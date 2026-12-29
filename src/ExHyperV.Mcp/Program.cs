@@ -256,6 +256,43 @@ static void ConfigureServices(IHostApplicationBuilder builder, McpLaunchOptions 
     builder.Services.AddSingleton<VmCheckpointTools>();
     builder.Services.AddSingleton<VmKvpTools>();
     builder.Services.AddSingleton<GpuTools>();
+    builder.Services.AddSingleton<ExHyperV.Research.IResearchSettingsService>(_ => new ExHyperV.Research.ResearchSettingsService());
+    builder.Services.AddSingleton<ExHyperV.Research.IResearchProfileStore, ExHyperV.Research.ProfileLoader>();
+    builder.Services.AddSingleton<ExHyperV.Research.ProfileResolver>(sp =>
+        new ExHyperV.Research.ProfileResolver(sp.GetRequiredService<ExHyperV.Research.IResearchProfileStore>()));
+    builder.Services.AddSingleton<ExHyperV.Research.ILabHyperVBackend, ExHyperV.Research.DefaultLabHyperVBackend>();
+    builder.Services.AddSingleton<ExHyperV.Research.IResearchLabService>(sp =>
+        new ExHyperV.Research.ResearchLabService(sp.GetRequiredService<ExHyperV.Research.ILabHyperVBackend>()));
+    builder.Services.AddSingleton<ExHyperV.Research.ResearchSettings>(_ => ExHyperV.Research.ResearchSettings.Default);
+    builder.Services.AddSingleton<ExHyperV.Research.IResearchRunService>(sp =>
+        new ExHyperV.Research.ResearchRunService(sp.GetRequiredService<ExHyperV.Research.ResearchSettings>()));
+    builder.Services.AddSingleton<ExHyperV.Research.IToolAdapterRegistry>(sp =>
+        new ExHyperV.Research.ToolAdapterRegistry(
+        [
+            new ExHyperV.Research.HashMetadataAdapter(),
+            new ExHyperV.Research.NoopAdapter(),
+        ]));
+    builder.Services.AddSingleton<ExHyperV.Research.IResearchCompletionStore>(sp =>
+        new ExHyperV.Research.ResearchCompletionStore(sp.GetRequiredService<ExHyperV.Research.ResearchSettings>()));
+    builder.Services.AddSingleton<ExHyperV.Research.IResearchAdapterRunner>(sp =>
+        new ExHyperV.Research.ResearchAdapterRunner(
+            sp.GetRequiredService<ExHyperV.Research.IResearchRunService>(),
+            sp.GetRequiredService<ExHyperV.Research.IToolAdapterRegistry>(),
+            sp.GetRequiredService<ExHyperV.Research.IResearchCompletionStore>()));
+    builder.Services.AddSingleton<ExHyperV.Research.IResearchEvidenceBundleWriter, ExHyperV.Research.ResearchEvidenceBundleWriter>();
+    builder.Services.AddSingleton<ExHyperV.Research.IResearchEvidenceVerifier, ExHyperV.Research.ResearchEvidenceVerifier>();
+    builder.Services.AddSingleton<ExHyperV.Research.IResearchEvidenceService>(sp =>
+        new ExHyperV.Research.ResearchEvidenceService(
+            sp.GetRequiredService<ExHyperV.Research.IResearchRunService>(),
+            sp.GetRequiredService<ExHyperV.Research.IResearchCompletionStore>(),
+            sp.GetRequiredService<ExHyperV.Research.IResearchEvidenceBundleWriter>(),
+            sp.GetRequiredService<ExHyperV.Research.IResearchEvidenceVerifier>(),
+            sp.GetRequiredService<ExHyperV.Research.ResearchSettings>()));
+    builder.Services.AddSingleton<ResearchSettingsTools>();
+    builder.Services.AddSingleton<ResearchProfileTools>();
+    builder.Services.AddSingleton<ResearchLabTools>();
+    builder.Services.AddSingleton<ResearchRunTools>();
+    builder.Services.AddSingleton<ResearchEvidenceTools>();
     builder.Services.AddSingleton<ConsoleSessionTools>();
     builder.Services.AddSingleton<ConsoleVisionTools>();
     builder.Services.AddSingleton<ConsoleInputTools>();

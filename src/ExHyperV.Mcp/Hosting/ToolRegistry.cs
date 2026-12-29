@@ -84,6 +84,11 @@ public static class ToolRegistry
             PublicMethods<VmCheckpointTools>(),
             PublicMethods<VmKvpTools>(),
             PublicMethods<GpuTools>(),
+            PublicMethods<ResearchSettingsTools>(),
+            PublicMethods<ResearchProfileTools>(),
+            PublicMethods<ResearchLabTools>(),
+            PublicMethods<ResearchRunTools>(),
+            PublicMethods<ResearchEvidenceTools>(),
             PublicMethods<ConsoleSessionTools>(),
             PublicMethods<ConsoleVisionTools>(),
             PublicMethods<ConsoleInputTools>(),
@@ -277,6 +282,7 @@ public static class ToolRegistry
             || name.StartsWith("vm_disk_", StringComparison.Ordinal) ? "guest"
         : name.StartsWith("console_", StringComparison.Ordinal) ? "console"
         : name.Contains("gpu", StringComparison.Ordinal) ? "devices"
+        : name.StartsWith("research_", StringComparison.Ordinal) ? "research"
         : name.StartsWith("vm_", StringComparison.Ordinal) || name.StartsWith("os_catalog_", StringComparison.Ordinal) ? "vm" : "host";
 
     // A read-only server still needs to cancel its queries and release their records/resources.

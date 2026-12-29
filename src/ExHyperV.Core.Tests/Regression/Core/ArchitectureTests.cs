@@ -67,12 +67,18 @@ public sealed class ArchitectureTests
                 || type == typeof(WmiInteropTests)
                 || type == typeof(DesktopConsoleGraphicsTests)
                 || type == typeof(HvRdpVmConnectNegotiationTests);
-            string requiredCategory = isWindowsIntegration ? "WindowsIntegration" : "Regression";
-            string otherSuiteCategory = isWindowsIntegration ? "Regression" : "WindowsIntegration";
+            bool isResearchLabIntegration = type == typeof(ResearchLabBackendIntegrationTests);
+            string requiredCategory =
+                isWindowsIntegration ? "WindowsIntegration" :
+                isResearchLabIntegration ? "ResearchLabIntegration" :
+                "Regression";
+            var forbiddenCategories = new[] { "Regression", "WindowsIntegration", "ResearchLabIntegration" }
+                .Where(category => category != requiredCategory).ToArray();
             Assert.IsTrue(categories.Contains(requiredCategory),
                 $"{type.FullName} must declare [TestCategory(\"{requiredCategory}\")].");
-            Assert.IsFalse(categories.Contains(otherSuiteCategory),
-                $"{type.FullName} must not declare [TestCategory(\"{otherSuiteCategory}\")].");
+            foreach (var otherSuiteCategory in forbiddenCategories)
+                Assert.IsFalse(categories.Contains(otherSuiteCategory),
+                    $"{type.FullName} must not declare [TestCategory(\"{otherSuiteCategory}\")].");
         }
     }
 

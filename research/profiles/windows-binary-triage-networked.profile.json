@@ -1,0 +1,73 @@
+{
+  "schemaVersion": "0.1.0",
+  "id": "windows-binary-triage-networked",
+  "revision": 1,
+  "name": "Windows Binary Triage (Networked)",
+  "description": "Networked variant of windows-binary-triage. Requires a scope record before use. Supply a scopeRecordId with every run. Intentionally invalid out-of-the-box: overlay this profile at %LOCALAPPDATA%/ExHyperV/Research/profiles/ with a real baseImage.{id,version,sha256,path} and a networked virtual switch identifier before calling research_plan.",
+  "osFamily": "windows",
+  "isolation": {
+    "mode": "networked",
+    "scopeRequired": true
+  },
+  "baseImage": {
+    "id": "REPLACE_ME",
+    "version": "REPLACE_ME",
+    "sha256": "REPLACE_ME"
+  },
+  "resources": {
+    "vcpu": 4,
+    "memoryMiB": 8192,
+    "diskGiB": 128
+  },
+  "integration": {
+    "clipboard": false,
+    "hostMounts": [],
+    "usb": false,
+    "passthrough": [],
+    "enhancedSession": false
+  },
+  "confirmations": ["start", "destroy", "network"],
+  "tools": [
+    {
+      "adapter": "hash-metadata",
+      "version": "0.1.0",
+      "side": "host"
+    },
+    {
+      "adapter": "procdump-manual",
+      "version": "0.1.0",
+      "side": "manual"
+    },
+    {
+      "adapter": "windbg-cdb-manual",
+      "version": "0.1.0",
+      "side": "manual"
+    }
+  ],
+  "steps": [
+    { "id": "preflight",     "type": "preflight" },
+    { "id": "provision",     "type": "provision",  "confirm": true },
+    { "id": "hash-metadata", "type": "run",        "adapter": "hash-metadata" },
+    { "id": "collect",       "type": "collect" },
+    { "id": "handoff",       "type": "manual",     "adapter": "windbg-cdb-manual" }
+  ],
+  "evidence": {
+    "collect": [
+      "artifacts/*.json",
+      "artifacts/*.log",
+      "artifacts/*.dmp",
+      "artifacts/*.har"
+    ],
+    "redact": [
+      "cookie",
+      "authorization",
+      "set-cookie",
+      "bearer",
+      "password",
+      "reset-token",
+      "email",
+      "ssn"
+    ],
+    "retentionDays": 30
+  }
+}

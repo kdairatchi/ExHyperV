@@ -1,0 +1,73 @@
+{
+  "schemaVersion": "0.1.0",
+  "id": "windows-binary-triage",
+  "revision": 1,
+  "name": "Windows Binary Triage",
+  "description": "Windows host-side triage of a researcher-supplied PE sample in a disposable offline VM. This built-in is intentionally invalid out-of-the-box: supply an overlay at %LOCALAPPDATA%/ExHyperV/Research/profiles/ with a real baseImage.{id,version,sha256,path} before calling research_plan.",
+  "osFamily": "windows",
+  "isolation": {
+    "mode": "offline",
+    "scopeRequired": false
+  },
+  "baseImage": {
+    "id": "REPLACE_ME",
+    "version": "REPLACE_ME",
+    "sha256": "REPLACE_ME"
+  },
+  "resources": {
+    "vcpu": 4,
+    "memoryMiB": 8192,
+    "diskGiB": 128
+  },
+  "integration": {
+    "clipboard": false,
+    "hostMounts": [],
+    "usb": false,
+    "passthrough": [],
+    "enhancedSession": false
+  },
+  "confirmations": ["start", "destroy"],
+  "tools": [
+    {
+      "adapter": "hash-metadata",
+      "version": "0.1.0",
+      "side": "host"
+    },
+    {
+      "adapter": "procdump-manual",
+      "version": "0.1.0",
+      "side": "manual"
+    },
+    {
+      "adapter": "windbg-cdb-manual",
+      "version": "0.1.0",
+      "side": "manual"
+    }
+  ],
+  "steps": [
+    { "id": "preflight",     "type": "preflight" },
+    { "id": "provision",     "type": "provision",  "confirm": true },
+    { "id": "hash-metadata", "type": "run",        "adapter": "hash-metadata" },
+    { "id": "collect",       "type": "collect" },
+    { "id": "handoff",       "type": "manual",     "adapter": "windbg-cdb-manual" }
+  ],
+  "evidence": {
+    "collect": [
+      "artifacts/*.json",
+      "artifacts/*.log",
+      "artifacts/*.dmp",
+      "artifacts/*.har"
+    ],
+    "redact": [
+      "cookie",
+      "authorization",
+      "set-cookie",
+      "bearer",
+      "password",
+      "reset-token",
+      "email",
+      "ssn"
+    ],
+    "retentionDays": 30
+  }
+}

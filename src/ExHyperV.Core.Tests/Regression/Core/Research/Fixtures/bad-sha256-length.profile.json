@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "0.1.0",
+  "id": "bad-sha256-length",
+  "revision": 1,
+  "name": "sha256 of wrong length",
+  "osFamily": "windows",
+  "isolation": { "mode": "offline" },
+  "baseImage": {
+    "id": "fixture-image",
+    "version": "1.0.0",
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+  },
+  "resources": { "vcpu": 2, "memoryMiB": 2048, "diskGiB": 32 },
+  "integration": { "clipboard": false, "hostMounts": [], "usb": false, "passthrough": [] },
+  "steps": [{ "id": "preflight", "type": "preflight" }]
+}

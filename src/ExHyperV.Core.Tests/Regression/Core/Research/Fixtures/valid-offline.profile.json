@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "0.1.0",
+  "id": "valid-offline",
+  "revision": 1,
+  "name": "Valid Offline Fixture",
+  "osFamily": "windows",
+  "isolation": { "mode": "offline" },
+  "baseImage": {
+    "id": "fixture-image",
+    "version": "1.0.0",
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "resources": { "vcpu": 2, "memoryMiB": 2048, "diskGiB": 32 },
+  "integration": { "clipboard": false, "hostMounts": [], "usb": false, "passthrough": [] },
+  "confirmations": ["start", "destroy"],
+  "steps": [
+    { "id": "preflight", "type": "preflight" },
+    { "id": "collect", "type": "collect" }
+  ]
+}

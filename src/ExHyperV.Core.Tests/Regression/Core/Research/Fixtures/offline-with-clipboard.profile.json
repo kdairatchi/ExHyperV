@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "0.1.0",
+  "id": "offline-with-clipboard",
+  "revision": 1,
+  "name": "Offline mode must reject clipboard=true",
+  "osFamily": "windows",
+  "isolation": { "mode": "offline" },
+  "baseImage": {
+    "id": "fixture-image",
+    "version": "1.0.0",
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "resources": { "vcpu": 2, "memoryMiB": 2048, "diskGiB": 32 },
+  "integration": { "clipboard": true, "hostMounts": [], "usb": false, "passthrough": [] },
+  "steps": [{ "id": "preflight", "type": "preflight" }]
+}

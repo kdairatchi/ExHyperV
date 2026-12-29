@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "0.1.0",
+  "id": "bad-sha256-sentinel",
+  "revision": 1,
+  "name": "sha256 is the REPLACE_ME sentinel",
+  "osFamily": "windows",
+  "isolation": { "mode": "offline" },
+  "baseImage": {
+    "id": "fixture-image",
+    "version": "1.0.0",
+    "sha256": "REPLACE_ME"
+  },
+  "resources": { "vcpu": 2, "memoryMiB": 2048, "diskGiB": 32 },
+  "integration": { "clipboard": false, "hostMounts": [], "usb": false, "passthrough": [] },
+  "steps": [{ "id": "preflight", "type": "preflight" }]
+}

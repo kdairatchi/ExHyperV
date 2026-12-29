@@ -66,7 +66,8 @@ catch (Exception error)
     return 1;
 }
 
+// Research is regression-covered; TestCatalog is for live-host test plan items.
 static bool IsOwnSource(string path) => !path.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-    .Intersect(new[] { "bin", "obj", "external", ".artifacts", ".cache", "Contracts", "Documentation" }, StringComparer.OrdinalIgnoreCase).Any();
+    .Intersect(new[] { "bin", "obj", "external", ".artifacts", ".cache", "Contracts", "Documentation", "Research" }, StringComparer.OrdinalIgnoreCase).Any();
 
 sealed record Method(string Key, string Path, int Line);

@@ -20,6 +20,9 @@
     <EmbeddedResource Include="ResourceInspection/Page.html" />
     <EmbeddedResource Include="ResourceInspection/Assets/Tabler/tabler.min.css" />
     <EmbeddedResource Include="TestPlanning/TestCatalog.json" />
+    <EmbeddedResource Include="Regression/Core/Research/Fixtures/*.profile.json">
+      <LogicalName>ExHyperV.Research.Tests.Fixtures.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
     <ProjectReference Include="../ExHyperV.Core/ExHyperV.Core.csproj" />
     <PackageReference Include="coverlet.MTP" Version="10.1.0" />
     <!-- Keep the existing diagnostic executable usable; share its verified scenarios. -->

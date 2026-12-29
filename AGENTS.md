@@ -11,3 +11,13 @@
 
 - `ExHyperV.App` 页面层通过 `Backend/` 访问 `Core`；界面文案与 `*.resx` 禁用分号（`;`、`；`）与间隔号（`·`），中英文键须对称（由 `AppStructureTests` 校验）。
 - 改动 `Assets/Styles.xaml`、`Contracts/`、多语言或 `ExHyperV.WoW` 时，同步保持 `Tokens.json` 与双端一致，并通过 `Generator --check`、`node website/scripts/sync-exhyperv-wow.mjs --check` 及 `npm --prefix src/ExHyperV.WoW test`。
+
+## Agent skills
+
+### Issue tracker
+
+Local markdown under `.scratch/<feature-slug>/`; GitHub Issues are disabled on this fork. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` at the repo root and ADRs under `docs/adr/`, created lazily by `/domain-modeling`. See `docs/agents/domain.md`.

@@ -1,7 +1,7 @@
 ﻿#Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Regression', 'Windows', 'All')]
+    [ValidateSet('Regression', 'Windows', 'Research', 'All')]
     [string]$Suite = 'Regression',
     [ValidateSet('win-x64', 'win-arm64')]
     [string]$Runtime = $(if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'win-arm64' } else { 'win-x64' }),
@@ -32,14 +32,24 @@ if ($LockedRestore) { $auditArguments += '-p:RestoreLockedMode=true' }
 & $dotnet @auditArguments -- --audit-tests $repo
 if ($LASTEXITCODE -ne 0) { throw '公开 API 缺少测试计划，请更新 TestPlanning/TestCatalog.json。' }
 
+if ($Suite -eq 'Research') {
+    $baseVhdx = [Environment]::GetEnvironmentVariable('EXHYPERV_TEST_BASE_VHDX', 'Process')
+    if ([string]::IsNullOrWhiteSpace($baseVhdx) -or -not (Test-Path -LiteralPath $baseVhdx)) {
+        throw 'Suite Research requires EXHYPERV_TEST_BASE_VHDX set to an existing read-only base VHDX.'
+    }
+}
+
 $environmentBefore = @{}
-foreach ($name in @('EXHYPERV_TEST_WINDOWS', 'TESTINGPLATFORM_TELEMETRY_OPTOUT', 'DOTNET_CLI_TELEMETRY_OPTOUT')) {
+foreach ($name in @('EXHYPERV_TEST_WINDOWS', 'EXHYPERV_TEST_BASE_VHDX', 'TESTINGPLATFORM_TELEMETRY_OPTOUT', 'DOTNET_CLI_TELEMETRY_OPTOUT')) {
     $environmentBefore[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 try {
     $env:TESTINGPLATFORM_TELEMETRY_OPTOUT = '1'
     $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
     $env:EXHYPERV_TEST_WINDOWS = if ($Suite -eq 'Regression') { '0' } else { '1' }
+    # EXHYPERV_TEST_BASE_VHDX propagates through from the caller when set; lab-backend
+    # integration tests read it and call Assert.Inconclusive when absent. Set it before
+    # running -Suite Windows if you want ResearchLabBackend* tests to execute.
     Push-Location $projectDirectory
     try {
         # Isolated artifacts avoid the application build's obj/bin.
@@ -58,6 +68,7 @@ try {
         $selection = switch ($Suite) {
             'Regression' { 'TestCategory=Regression' }
             'Windows' { 'TestCategory=WindowsIntegration' }
+            'Research' { 'TestCategory=ResearchLabIntegration' }
             'All' { '(TestCategory=Regression|TestCategory=WindowsIntegration)' }
         }
         if ($Filter) { $selection = "($selection)&($Filter)" }

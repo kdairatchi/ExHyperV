@@ -36,6 +36,15 @@
   <ItemGroup>
     <EmbeddedResource Include="Assets/pci.ids" LogicalName="ExHyperV.Assets.pci.ids" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Built-in research profiles embedded for the ProfileLoader; schema shipped on disk only.
+         Both variants intentionally fail validation until the researcher overlays a real
+         baseImage.sha256 at %LOCALAPPDATA%\ExHyperV\Research\profiles\<id>.profile.json. -->
+    <EmbeddedResource Include="..\..\research\profiles\windows-binary-triage.profile.json"
+                      LogicalName="ExHyperV.Research.Profiles.windows-binary-triage.profile.json" />
+    <EmbeddedResource Include="..\..\research\profiles\windows-binary-triage-networked.profile.json"
+                      LogicalName="ExHyperV.Research.Profiles.windows-binary-triage-networked.profile.json" />
+  </ItemGroup>
   <Import Project="Management/VirtualMachines/Gpu/Assignment/Guest/Guest.targets" />
   <Import Project="../../.github/build/winui-publish/CompressedResources.targets" />
 </Project>
