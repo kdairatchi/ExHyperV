@@ -15,6 +15,7 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
     private readonly IResearchEvidenceBundleWriter writer;
     private readonly IResearchEvidenceVerifier verifier;
     private readonly ResearchSettings settings;
+    private readonly IResearchPathProbe pathProbe;
 
     /// <summary>Wires the evidence service to its persistence, writer, verifier, and settings.</summary>
     public ResearchEvidenceService(
@@ -23,7 +24,17 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
         IResearchEvidenceBundleWriter writer,
         IResearchEvidenceVerifier verifier,
         ResearchSettings settings)
+        : this(runs, completions, writer, verifier, settings, ResearchPathProbe.Instance) { }
+
+    internal ResearchEvidenceService(
+        IResearchRunService runs,
+        IResearchCompletionStore completions,
+        IResearchEvidenceBundleWriter writer,
+        IResearchEvidenceVerifier verifier,
+        ResearchSettings settings,
+        IResearchPathProbe pathProbe)
     {
+        this.pathProbe = pathProbe;
         ArgumentNullException.ThrowIfNull(runs);
         ArgumentNullException.ThrowIfNull(completions);
         ArgumentNullException.ThrowIfNull(writer);
@@ -39,10 +50,10 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
     /// <inheritdoc />
     public async Task<ApiResponse<FinalizationReceipt>> FinalizeAsync(string runId, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(runId))
-            return ApiResponse<FinalizationReceipt>.Fail(
-                "evidence.finalize.runId.required: runId must not be empty.",
-                kind: ApiErrorKind.InvalidArgument);
+        ApiResponse<ResolvedResearchPath> resolvedId = ResearchIdentity.ResolveRun(settings, runId);
+        if (!resolvedId.Success || resolvedId.Data is null)
+            return ApiResponse<FinalizationReceipt>.Fail(resolvedId.Error!, kind: resolvedId.ErrorKind, exception: resolvedId.Exception);
+        runId = resolvedId.Data.CanonicalId;
 
         // Authoritative run state from persisted store.
         ApiResponse<Run> runLoad = await runs.GetAsync(runId, cancellationToken).ConfigureAwait(false);
@@ -60,11 +71,10 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
                 $"evidence.finalize.notTerminal: run '{runId}' is still Planned; finalize requires a terminal state.",
                 kind: ApiErrorKind.InvalidState);
 
-        string bundleRoot = ResolveBundleRoot(runId);
-        if (!Directory.Exists(bundleRoot))
+        string bundleRoot = resolvedId.Data.OwnedFolder;
+        if (InspectBundleRoot(bundleRoot) is { } pathError)
             return ApiResponse<FinalizationReceipt>.Fail(
-                $"evidence.finalize.bundle.notFound: no evidence directory for run '{runId}'.",
-                kind: ApiErrorKind.NotFound);
+                pathError.Error!, kind: pathError.ErrorKind, exception: pathError.Exception);
 
         // Pre-check commit marker so we can report alreadyFinalized distinctly
         // from any downstream writer failure.
@@ -76,9 +86,19 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
 
         // Authoritative completion from persisted store — never trust the caller.
         ApiResponse<ResearchRunCompletion> completionLoad = await completions.GetAsync(runId, cancellationToken).ConfigureAwait(false);
+        if (!completionLoad.Success && completionLoad.Error?.StartsWith("completion.store.notFound:", StringComparison.Ordinal) != true)
+            return ApiResponse<FinalizationReceipt>.Fail(completionLoad.Error!,
+                kind: completionLoad.ErrorKind, exception: completionLoad.Exception);
         if (!completionLoad.Success || completionLoad.Data is null)
             return ApiResponse<FinalizationReceipt>.Fail(
                 $"evidence.finalize.completion.notFound: no persisted completion for run '{runId}'; the runner did not finish or did not save a record.",
+                kind: ApiErrorKind.NotFound);
+        // Defence in depth: the completion store's GetAsync already binds
+        // identity, but re-check here so Finalize cannot build a receipt
+        // against a completion payload whose embedded RunId drifted.
+        if (!string.Equals(completionLoad.Data.RunId, runId, StringComparison.Ordinal))
+            return ApiResponse<FinalizationReceipt>.Fail(
+                ResearchIdentity.IdentityMismatchError("completion", runId),
                 kind: ApiErrorKind.NotFound);
 
         // Preserve the run's terminal state in the committed manifest.
@@ -115,19 +135,33 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
     /// <inheritdoc />
     public Task<ApiResponse<BundleVerificationResult>> VerifyAsync(string runId, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(runId))
+        ApiResponse<ResolvedResearchPath> resolved = ResearchIdentity.ResolveRun(settings, runId);
+        if (!resolved.Success || resolved.Data is null)
             return Task.FromResult(ApiResponse<BundleVerificationResult>.Fail(
-                "evidence.verify.runId.required: runId must not be empty.",
-                kind: ApiErrorKind.InvalidArgument));
+                resolved.Error!, kind: resolved.ErrorKind, exception: resolved.Exception));
 
-        string bundleRoot = ResolveBundleRoot(runId);
-        if (!Directory.Exists(bundleRoot))
+        string bundleRoot = resolved.Data.OwnedFolder;
+        if (InspectBundleRoot(bundleRoot) is { } pathError)
             return Task.FromResult(ApiResponse<BundleVerificationResult>.Fail(
-                $"evidence.verify.bundle.notFound: no evidence directory for run '{runId}'.",
-                kind: ApiErrorKind.NotFound));
+                pathError.Error!, kind: pathError.ErrorKind, exception: pathError.Exception));
 
         return verifier.VerifyAsync(bundleRoot, cancellationToken);
     }
 
-    private string ResolveBundleRoot(string runId) => Path.Combine(settings.Paths.Evidence, runId);
+    private ApiResponse? InspectBundleRoot(string bundleRoot)
+    {
+        try
+        {
+            if (ResearchPathProbe.Inspect(pathProbe, bundleRoot) is FileAttributes attributes &&
+                (attributes & FileAttributes.Directory) != 0)
+                return null;
+            return ApiResponse.Fail("evidence.bundle.notFound: no evidence directory exists for the selected run.",
+                kind: ApiErrorKind.NotFound);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ApiResponse.Fail("evidence.bundle.accessDenied: could not safely open the selected evidence directory.",
+                kind: ApiErrorKind.AccessDenied, exception: ex);
+        }
+    }
 }

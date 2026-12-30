@@ -279,7 +279,7 @@ public sealed class ResearchLabServiceTests
         Assert.AreEqual(LabCheckpointKind.Standard, result.Data.Kind);
         Assert.AreNotEqual(Guid.Empty, result.Data.Id);
         Assert.AreEqual(1, backend.CheckpointsCreated.Count);
-        Assert.AreEqual(lab.VmName, backend.CheckpointsCreated[0].Vm);
+        Assert.AreEqual(lab.Resources!.VmId, backend.CheckpointsCreated[0].Vm);
     }
 
     [TestMethod]
@@ -465,12 +465,15 @@ public sealed class ResearchLabServiceTests
 
     private sealed class StubBackend : ILabHyperVBackend
     {
+        public Task<ApiResponse> VerifyOwnershipAsync(Lab lab, bool allowMissing, CancellationToken cancellationToken = default)
+            => Task.FromResult(ApiResponse.Ok());
+
         public List<string> DisksCreated { get; } = [];
         public List<string> DisksDeleted { get; } = [];
         public List<string> VmsCreated { get; } = [];
-        public List<string> VmsStarted { get; } = [];
-        public List<string> VmsStopped { get; } = [];
-        public List<string> VmsDestroyed { get; } = [];
+        public List<Guid> VmsStarted { get; } = [];
+        public List<Guid> VmsStopped { get; } = [];
+        public List<Guid> VmsDestroyed { get; } = [];
 
         public bool FailOnDiskCreate { get; init; }
         public bool FailOnVmCreate { get; init; }
@@ -482,28 +485,28 @@ public sealed class ResearchLabServiceTests
             return Task.FromResult(ApiResponse.Ok());
         }
 
-        public Task<ApiResponse> CreateVmAsync(string vmName, string diffDiskPath, int vcpu, int memoryMiB, string? switchId, CancellationToken cancellationToken = default)
+        public Task<ApiResponse<LabResourceBinding>> CreateVmAsync(string vmName, string diffDiskPath, int vcpu, int memoryMiB, string? switchId, CancellationToken cancellationToken = default)
         {
-            if (FailOnVmCreate) return Task.FromResult(ApiResponse.Fail("stub: vm create refused"));
+            if (FailOnVmCreate) return Task.FromResult(ApiResponse<LabResourceBinding>.Fail("stub: vm create refused"));
             VmsCreated.Add(vmName);
+            return Task.FromResult(ApiResponse<LabResourceBinding>.Ok(new(Guid.NewGuid(), "fixture-disk")));
+        }
+
+        public Task<ApiResponse> StartVmAsync(Guid vmId, CancellationToken cancellationToken = default)
+        {
+            VmsStarted.Add(vmId);
             return Task.FromResult(ApiResponse.Ok());
         }
 
-        public Task<ApiResponse> StartVmAsync(string vmName, CancellationToken cancellationToken = default)
+        public Task<ApiResponse> StopVmAsync(Guid vmId, CancellationToken cancellationToken = default)
         {
-            VmsStarted.Add(vmName);
+            VmsStopped.Add(vmId);
             return Task.FromResult(ApiResponse.Ok());
         }
 
-        public Task<ApiResponse> StopVmAsync(string vmName, CancellationToken cancellationToken = default)
+        public Task<ApiResponse> DestroyVmAsync(Guid vmId, CancellationToken cancellationToken = default)
         {
-            VmsStopped.Add(vmName);
-            return Task.FromResult(ApiResponse.Ok());
-        }
-
-        public Task<ApiResponse> DestroyVmAsync(string vmName, CancellationToken cancellationToken = default)
-        {
-            VmsDestroyed.Add(vmName);
+            VmsDestroyed.Add(vmId);
             return Task.FromResult(ApiResponse.Ok());
         }
 
@@ -513,43 +516,43 @@ public sealed class ResearchLabServiceTests
             return Task.FromResult(ApiResponse.Ok());
         }
 
-        public List<(string Vm, string Name, LabCheckpointKind Kind)> CheckpointsCreated { get; } = [];
-        public List<(string Vm, Guid Id)> CheckpointsRestored { get; } = [];
-        public List<(string Vm, Guid Id)> CheckpointsDeleted { get; } = [];
-        public Dictionary<string, List<BackendCheckpoint>> CheckpointsByVm { get; } = new(StringComparer.Ordinal);
+        public List<(Guid Vm, string Name, LabCheckpointKind Kind)> CheckpointsCreated { get; } = [];
+        public List<(Guid Vm, Guid Id)> CheckpointsRestored { get; } = [];
+        public List<(Guid Vm, Guid Id)> CheckpointsDeleted { get; } = [];
+        public Dictionary<Guid, List<BackendCheckpoint>> CheckpointsByVm { get; } = new();
         public bool FailOnCheckpointCreate { get; init; }
 
-        public Task<ApiResponse<Guid>> CreateCheckpointAsync(string vmName, string checkpointName,
+        public Task<ApiResponse<Guid>> CreateCheckpointAsync(Guid vmId, string checkpointName,
             LabCheckpointKind kind, CancellationToken cancellationToken = default)
         {
             if (FailOnCheckpointCreate) return Task.FromResult(ApiResponse<Guid>.Fail("stub: checkpoint create refused"));
             var id = Guid.NewGuid();
-            CheckpointsCreated.Add((vmName, checkpointName, kind));
-            if (!CheckpointsByVm.TryGetValue(vmName, out var list)) CheckpointsByVm[vmName] = list = [];
+            CheckpointsCreated.Add((vmId, checkpointName, kind));
+            if (!CheckpointsByVm.TryGetValue(vmId, out var list)) CheckpointsByVm[vmId] = list = [];
             list.Add(new BackendCheckpoint(id, checkpointName, DateTimeOffset.UtcNow, ParentId: null, kind));
             return Task.FromResult(ApiResponse<Guid>.Ok(id));
         }
 
-        public Task<ApiResponse<IReadOnlyList<BackendCheckpoint>>> ListCheckpointsAsync(string vmName,
+        public Task<ApiResponse<IReadOnlyList<BackendCheckpoint>>> ListCheckpointsAsync(Guid vmId,
             CancellationToken cancellationToken = default)
         {
-            if (!CheckpointsByVm.TryGetValue(vmName, out var list)) list = [];
+            if (!CheckpointsByVm.TryGetValue(vmId, out var list)) list = [];
             IReadOnlyList<BackendCheckpoint> readOnly = [.. list];
             return Task.FromResult(ApiResponse<IReadOnlyList<BackendCheckpoint>>.Ok(readOnly));
         }
 
-        public Task<ApiResponse> RestoreCheckpointAsync(string vmName, Guid checkpointId,
+        public Task<ApiResponse> RestoreCheckpointAsync(Guid vmId, Guid checkpointId,
             CancellationToken cancellationToken = default)
         {
-            CheckpointsRestored.Add((vmName, checkpointId));
+            CheckpointsRestored.Add((vmId, checkpointId));
             return Task.FromResult(ApiResponse.Ok());
         }
 
-        public Task<ApiResponse> DeleteCheckpointAsync(string vmName, Guid checkpointId,
+        public Task<ApiResponse> DeleteCheckpointAsync(Guid vmId, Guid checkpointId,
             CancellationToken cancellationToken = default)
         {
-            CheckpointsDeleted.Add((vmName, checkpointId));
-            if (CheckpointsByVm.TryGetValue(vmName, out var list))
+            CheckpointsDeleted.Add((vmId, checkpointId));
+            if (CheckpointsByVm.TryGetValue(vmId, out var list))
                 list.RemoveAll(c => c.Id == checkpointId);
             return Task.FromResult(ApiResponse.Ok());
         }

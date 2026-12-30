@@ -74,12 +74,10 @@ public sealed class ResearchLabBackendIntegrationTests
 
     [TestMethod]
     [TestCategory("OperationCommand")]
-    public async Task DestroyVmAsync_ForUnknownVmName_IsIdempotent()
+    public async Task DestroyVmAsync_ForUnknownVmId_IsIdempotent()
     {
         var backend = new DefaultLabHyperVBackend();
-        string vmName = "ExHyperV-Research-Missing-" + Guid.NewGuid().ToString("N").Substring(0, 8);
-
-        var result = await backend.DestroyVmAsync(vmName);
+        var result = await backend.DestroyVmAsync(Guid.NewGuid());
 
         Assert.IsTrue(result.Success,
             "DestroyVmAsync must succeed when the VM does not exist (idempotent contract). Error: " + result.Error);
@@ -102,14 +100,9 @@ public sealed class ResearchLabBackendIntegrationTests
             Assert.IsFalse(create.Success,
                 "CreateVmAsync must fail when handed an invalid base VHDX. Got Success with error: " + create.Error);
 
-            // Whether VmCreateService registered the VM partially before rolling back or never registered it at all,
-            // DestroyVmAsync must clean up safely — this is the "no half-VM left behind" contract.
-            var destroy = await backend.DestroyVmAsync(vmName);
-            Assert.IsTrue(destroy.Success,
-                "DestroyVmAsync after a failed create must succeed (idempotent cleanup). Error: " + destroy.Error);
-
-            var again = await backend.DestroyVmAsync(vmName);
-            Assert.IsTrue(again.Success, "DestroyVmAsync must remain idempotent across repeat calls.");
+            var registered = await ExHyperV.Services.VmIdentity.ResolveAsync(vmName);
+            if (registered.Success) await backend.DestroyVmAsync(registered.Data);
+            Assert.AreEqual(ApiErrorKind.NotFound, registered.ErrorKind, "Failed creation must roll back the VM.");
         }
         finally
         {
@@ -128,34 +121,35 @@ public sealed class ResearchLabBackendIntegrationTests
         Assert.IsTrue((await backend.CreateDifferencingDiskAsync(baseVhdx, diff)).Success);
         var create = await backend.CreateVmAsync(vmName, diff, vcpu: 2, memoryMiB: 2048, switchId: null);
         Assert.IsTrue(create.Success, create.Error);
+        Guid vmId = create.Data!.VmId;
         try
         {
             // Create a checkpoint.
-            var ck = await backend.CreateCheckpointAsync(vmName, "snapshot-1", LabCheckpointKind.Standard);
+            var ck = await backend.CreateCheckpointAsync(vmId, "snapshot-1", LabCheckpointKind.Standard);
             Assert.IsTrue(ck.Success, ck.Error);
             Assert.AreNotEqual(Guid.Empty, ck.Data);
 
             // List — should find it.
-            var list = await backend.ListCheckpointsAsync(vmName);
+            var list = await backend.ListCheckpointsAsync(vmId);
             Assert.IsTrue(list.Success, list.Error);
             Assert.AreEqual(1, list.Data!.Count);
             Assert.AreEqual(ck.Data, list.Data[0].Id);
             Assert.AreEqual("snapshot-1", list.Data[0].Name);
 
             // Restore — non-destructive to the checkpoint itself.
-            var restore = await backend.RestoreCheckpointAsync(vmName, ck.Data);
+            var restore = await backend.RestoreCheckpointAsync(vmId, ck.Data);
             Assert.IsTrue(restore.Success, restore.Error);
-            Assert.AreEqual(1, (await backend.ListCheckpointsAsync(vmName)).Data!.Count,
+            Assert.AreEqual(1, (await backend.ListCheckpointsAsync(vmId)).Data!.Count,
                 "Restore must not delete the checkpoint.");
 
             // Delete — auto-merges; backend returns after merge completes.
-            var delete = await backend.DeleteCheckpointAsync(vmName, ck.Data);
+            var delete = await backend.DeleteCheckpointAsync(vmId, ck.Data);
             Assert.IsTrue(delete.Success, delete.Error);
-            Assert.AreEqual(0, (await backend.ListCheckpointsAsync(vmName)).Data!.Count);
+            Assert.AreEqual(0, (await backend.ListCheckpointsAsync(vmId)).Data!.Count);
         }
         finally
         {
-            var destroy = await backend.DestroyVmAsync(vmName);
+            var destroy = await backend.DestroyVmAsync(vmId);
             Assert.IsTrue(destroy.Success, "DestroyVmAsync cleanup: " + destroy.Error);
             Assert.IsTrue((await backend.DeleteDiskAsync(diff)).Success);
         }
@@ -170,16 +164,18 @@ public sealed class ResearchLabBackendIntegrationTests
         string diff = Path.Combine(workRoot, vmName + ".vhdx");
 
         Assert.IsTrue((await backend.CreateDifferencingDiskAsync(baseVhdx, diff)).Success);
-        Assert.IsTrue((await backend.CreateVmAsync(vmName, diff, vcpu: 2, memoryMiB: 2048, switchId: null)).Success);
+        var create = await backend.CreateVmAsync(vmName, diff, vcpu: 2, memoryMiB: 2048, switchId: null);
+        Assert.IsTrue(create.Success, create.Error);
+        Guid vmId = create.Data!.VmId;
         try
         {
-            var result = await backend.DeleteCheckpointAsync(vmName, Guid.NewGuid());
+            var result = await backend.DeleteCheckpointAsync(vmId, Guid.NewGuid());
             Assert.IsTrue(result.Success,
                 "DeleteCheckpointAsync must succeed when the checkpoint does not exist (idempotent). Error: " + result.Error);
         }
         finally
         {
-            await backend.DestroyVmAsync(vmName);
+            await backend.DestroyVmAsync(vmId);
             await backend.DeleteDiskAsync(diff);
         }
     }
@@ -195,19 +191,34 @@ public sealed class ResearchLabBackendIntegrationTests
         var disk = await backend.CreateDifferencingDiskAsync(baseVhdx, diff);
         Assert.IsTrue(disk.Success, disk.Error);
 
-        ApiResponse create;
+        ApiResponse<LabResourceBinding> create = await backend.CreateVmAsync(vmName, diff, vcpu: 2, memoryMiB: 2048, switchId: null);
         try
         {
-            create = await backend.CreateVmAsync(vmName, diff, vcpu: 2, memoryMiB: 2048, switchId: null);
             Assert.IsTrue(create.Success, "CreateVmAsync failed: " + create.Error);
+            Assert.AreNotEqual(Guid.Empty, create.Data!.VmId);
+
+            Lab lab = new(Guid.CreateVersion7().ToString("D"), null, "integration", string.Empty,
+                baseVhdx, diff, vmName, 2, 2048, "isolated", null, LabState.Provisioned, null,
+                DateTime.UtcNow, DateTime.UtcNow, Resources: create.Data);
+            var owned = await backend.VerifyOwnershipAsync(lab, allowMissing: false);
+            Assert.IsTrue(owned.Success, owned.Error);
+
+            var wrongGuid = await backend.VerifyOwnershipAsync(
+                lab with { Resources = create.Data with { VmId = Guid.NewGuid() } }, allowMissing: false);
+            Assert.AreEqual(ApiErrorKind.NotFound, wrongGuid.ErrorKind);
+
+            var wrongHome = await backend.VerifyOwnershipAsync(lab with { VmName = vmName + "-other" }, allowMissing: false);
+            Assert.AreEqual(ApiErrorKind.NotFound, wrongHome.ErrorKind);
         }
         finally
         {
-            // Must always attempt teardown so a failed assert never orphans a VM.
-            var destroy = await backend.DestroyVmAsync(vmName);
-            Assert.IsTrue(destroy.Success, "DestroyVmAsync failed: " + destroy.Error);
-            var againDestroy = await backend.DestroyVmAsync(vmName);
-            Assert.IsTrue(againDestroy.Success, "DestroyVmAsync must be idempotent.");
+            if (create.Data is { } resources)
+            {
+                var destroy = await backend.DestroyVmAsync(resources.VmId);
+                Assert.IsTrue(destroy.Success, "DestroyVmAsync failed: " + destroy.Error);
+                var againDestroy = await backend.DestroyVmAsync(resources.VmId);
+                Assert.IsTrue(againDestroy.Success, "DestroyVmAsync must be idempotent.");
+            }
 
             var deleteDisk = await backend.DeleteDiskAsync(diff);
             Assert.IsTrue(deleteDisk.Success, "DeleteDiskAsync after destroy failed: " + deleteDisk.Error);

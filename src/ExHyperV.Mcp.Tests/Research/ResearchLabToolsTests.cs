@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using ExHyperV.Mcp.Hosting;
@@ -45,7 +46,32 @@ public sealed class ResearchLabToolsTests
     }
 
     [TestMethod]
-    public async Task Destroy_WithCorrectKey_ForwardsConfirmationAndReachesBackend()
+    [DataRow("vmName")]
+    [DataRow("differencingDiskPath")]
+    public async Task Destroy_WithMismatchedResource_DoesNotReachBackend(string field)
+    {
+        CountingBackend backend = new();
+        ResearchLabService service = new(settings, backend);
+        ResearchLabTools tools = new(service, new ProfileResolver(new ProfileLoader()));
+        Lab lab = await ProvisionLab(service);
+        Lab other = await ProvisionLab(service);
+        string manifestPath = Path.Combine(settings.Paths.Workspaces, lab.LabId, "lab.json");
+        JsonObject manifest = JsonNode.Parse(await File.ReadAllTextAsync(manifestPath))!.AsObject();
+        manifest[field] = field == "vmName" ? other.VmName : other.DifferencingDiskPath;
+        await File.WriteAllTextAsync(manifestPath, manifest.ToJsonString());
+
+        CallToolResult result = await tools.Destroy(lab.LabId, confirmationKey: "destroy");
+
+        Assert.IsTrue(result.IsError == true);
+        StringAssert.Contains(result.StructuredContent!.Value.GetRawText(), "lab.resource.identityMismatch");
+        Assert.AreEqual(0, backend.VmsDestroyed.Count);
+        Assert.AreEqual(0, backend.DisksDeleted.Count);
+        Assert.IsTrue(File.Exists(manifestPath));
+        Assert.IsTrue((await service.GetAsync(other.LabId)).Success);
+    }
+
+    [TestMethod]
+    public async Task Destroy_WithCorrectKey_UsesTheProvisionedVmGuid()
     {
         CountingBackend backend = new();
         ResearchLabService service = new(settings, backend);
@@ -56,6 +82,7 @@ public sealed class ResearchLabToolsTests
 
         Assert.IsFalse(result.IsError == true, "Correct key must succeed.");
         Assert.AreEqual(1, backend.VmsDestroyed.Count, "Backend must see one destroy for the correct key.");
+        Assert.AreEqual(lab.Resources!.VmId, backend.VmsDestroyed[0]);
     }
 
     [TestMethod]
@@ -235,48 +262,55 @@ public sealed class ResearchLabToolsTests
 
     private sealed class CountingBackend : ILabHyperVBackend
     {
-        public List<string> VmsDestroyed { get; } = [];
-        public List<(string Vm, Guid Id)> CheckpointsRestored { get; } = [];
-        public List<(string Vm, Guid Id)> CheckpointsDeleted { get; } = [];
-        private readonly Dictionary<string, List<BackendCheckpoint>> ckptsByVm = new(StringComparer.Ordinal);
+        public Task<ApiResponse> VerifyOwnershipAsync(Lab lab, bool allowMissing, CancellationToken cancellationToken = default)
+            => Task.FromResult(ApiResponse.Ok());
+
+        public List<Guid> VmsDestroyed { get; } = [];
+        public List<string> DisksDeleted { get; } = [];
+        public List<(Guid Vm, Guid Id)> CheckpointsRestored { get; } = [];
+        public List<(Guid Vm, Guid Id)> CheckpointsDeleted { get; } = [];
+        private readonly Dictionary<Guid, List<BackendCheckpoint>> ckptsByVm = new();
 
         public Task<ApiResponse> CreateDifferencingDiskAsync(string baseImagePath, string diffDiskPath, CancellationToken cancellationToken = default)
             => Task.FromResult(ApiResponse.Ok());
-        public Task<ApiResponse> CreateVmAsync(string vmName, string diffDiskPath, int vcpu, int memoryMiB, string? switchId, CancellationToken cancellationToken = default)
+        public Task<ApiResponse<LabResourceBinding>> CreateVmAsync(string vmName, string diffDiskPath, int vcpu, int memoryMiB, string? switchId, CancellationToken cancellationToken = default)
+            => Task.FromResult(ApiResponse<LabResourceBinding>.Ok(new(Guid.NewGuid(), "fixture-disk")));
+        public Task<ApiResponse> StartVmAsync(Guid vmId, CancellationToken cancellationToken = default)
             => Task.FromResult(ApiResponse.Ok());
-        public Task<ApiResponse> StartVmAsync(string vmName, CancellationToken cancellationToken = default)
+        public Task<ApiResponse> StopVmAsync(Guid vmId, CancellationToken cancellationToken = default)
             => Task.FromResult(ApiResponse.Ok());
-        public Task<ApiResponse> StopVmAsync(string vmName, CancellationToken cancellationToken = default)
-            => Task.FromResult(ApiResponse.Ok());
-        public Task<ApiResponse> DestroyVmAsync(string vmName, CancellationToken cancellationToken = default)
+        public Task<ApiResponse> DestroyVmAsync(Guid vmId, CancellationToken cancellationToken = default)
         {
-            VmsDestroyed.Add(vmName);
+            VmsDestroyed.Add(vmId);
             return Task.FromResult(ApiResponse.Ok());
         }
         public Task<ApiResponse> DeleteDiskAsync(string diskPath, CancellationToken cancellationToken = default)
-            => Task.FromResult(ApiResponse.Ok());
-        public Task<ApiResponse<Guid>> CreateCheckpointAsync(string vmName, string checkpointName, LabCheckpointKind kind, CancellationToken cancellationToken = default)
+        {
+            DisksDeleted.Add(diskPath);
+            return Task.FromResult(ApiResponse.Ok());
+        }
+        public Task<ApiResponse<Guid>> CreateCheckpointAsync(Guid vmId, string checkpointName, LabCheckpointKind kind, CancellationToken cancellationToken = default)
         {
             Guid id = Guid.NewGuid();
-            if (!ckptsByVm.TryGetValue(vmName, out var list)) ckptsByVm[vmName] = list = [];
+            if (!ckptsByVm.TryGetValue(vmId, out var list)) ckptsByVm[vmId] = list = [];
             list.Add(new BackendCheckpoint(id, checkpointName, DateTimeOffset.UtcNow, ParentId: null, kind));
             return Task.FromResult(ApiResponse<Guid>.Ok(id));
         }
-        public Task<ApiResponse<IReadOnlyList<BackendCheckpoint>>> ListCheckpointsAsync(string vmName, CancellationToken cancellationToken = default)
+        public Task<ApiResponse<IReadOnlyList<BackendCheckpoint>>> ListCheckpointsAsync(Guid vmId, CancellationToken cancellationToken = default)
         {
-            if (!ckptsByVm.TryGetValue(vmName, out var list)) list = [];
+            if (!ckptsByVm.TryGetValue(vmId, out var list)) list = [];
             IReadOnlyList<BackendCheckpoint> ro = [.. list];
             return Task.FromResult(ApiResponse<IReadOnlyList<BackendCheckpoint>>.Ok(ro));
         }
-        public Task<ApiResponse> RestoreCheckpointAsync(string vmName, Guid checkpointId, CancellationToken cancellationToken = default)
+        public Task<ApiResponse> RestoreCheckpointAsync(Guid vmId, Guid checkpointId, CancellationToken cancellationToken = default)
         {
-            CheckpointsRestored.Add((vmName, checkpointId));
+            CheckpointsRestored.Add((vmId, checkpointId));
             return Task.FromResult(ApiResponse.Ok());
         }
-        public Task<ApiResponse> DeleteCheckpointAsync(string vmName, Guid checkpointId, CancellationToken cancellationToken = default)
+        public Task<ApiResponse> DeleteCheckpointAsync(Guid vmId, Guid checkpointId, CancellationToken cancellationToken = default)
         {
-            CheckpointsDeleted.Add((vmName, checkpointId));
-            if (ckptsByVm.TryGetValue(vmName, out var list)) list.RemoveAll(c => c.Id == checkpointId);
+            CheckpointsDeleted.Add((vmId, checkpointId));
+            if (ckptsByVm.TryGetValue(vmId, out var list)) list.RemoveAll(c => c.Id == checkpointId);
             return Task.FromResult(ApiResponse.Ok());
         }
     }

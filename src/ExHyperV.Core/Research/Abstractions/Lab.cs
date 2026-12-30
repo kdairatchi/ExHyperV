@@ -51,6 +51,7 @@ namespace ExHyperV.Research;
 /// not been restored. Readers persist this so run manifests can state
 /// "reproduction performed after restore to checkpoint X".
 /// </param>
+/// <param name="Resources">Physical resource identities captured during provisioning.</param>
 public sealed record Lab(
     string LabId,
     string? DisplayName,
@@ -67,4 +68,8 @@ public sealed record Lab(
     string? StateReason,
     DateTime CreatedAtUtc,
     DateTime LastTransitionAtUtc,
-    Guid? RestoredFromCheckpointId = null);
+    Guid? RestoredFromCheckpointId = null,
+    LabResourceBinding? Resources = null);
+
+/// <summary>The created Hyper-V VM GUID and the differencing disk's host file identity.</summary>
+public sealed record LabResourceBinding(Guid VmId, string DiskIdentity);

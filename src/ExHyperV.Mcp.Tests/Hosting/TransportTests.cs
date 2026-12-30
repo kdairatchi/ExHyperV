@@ -55,6 +55,52 @@ public sealed class TransportTests
     }
 
     [TestMethod]
+    public async Task RegisteredResearchToolsRejectNonCanonicalIds()
+    {
+        const string id = "019abcd0-1234-7123-8123-0123456789AB";
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        await using var client = await McpClient.CreateAsync(new StdioClientTransport(new()
+        {
+            Command = Exe,
+            Arguments = ["--access", "manage", "--loading", "all", "--toolsets", "research"],
+            EnvironmentVariables = new Dictionary<string, string?> { ["EXHYPERV_MCP_STATE_DIRECTORY"] = directory }
+        }), cancellationToken: timeout.Token);
+
+        foreach (var (name, args, error) in new (string, Dictionary<string, object?>, string)[]
+        {
+            ("research_run_get", new() { ["runId"] = id }, "run.identity.invalid"),
+            ("research_run_plan", new() { ["labId"] = id, ["profileId"] = "unused-fixture" }, "lab.identity.invalid"),
+            ("research_run_start", new() { ["runId"] = id }, "run.identity.invalid"),
+            ("research_run_cancel", new() { ["runId"] = id }, "run.identity.invalid"),
+            ("research_run_ack_confirmation", new() { ["runId"] = id, ["key"] = "start" }, "run.identity.invalid"),
+            ("research_run_ack_warning", new() { ["runId"] = id, ["code"] = "test", ["reason"] = "test" }, "run.identity.invalid"),
+            ("research_run_execute", new() { ["runId"] = id, ["targetPath"] = directory }, "run.identity.invalid"),
+            ("research_evidence_verify", new() { ["runId"] = id }, "run.identity.invalid"),
+            ("research_evidence_finalize", new() { ["runId"] = id }, "run.identity.invalid"),
+            ("research_lab_get", new() { ["labId"] = id }, "lab.identity.invalid"),
+            ("research_lab_create", new() { ["labId"] = id }, "lab.identity.invalid"),
+            ("research_lab_start", new() { ["labId"] = id }, "lab.identity.invalid"),
+            ("research_lab_stop", new() { ["labId"] = id }, "lab.identity.invalid"),
+            ("research_lab_destroy", new() { ["labId"] = id, ["confirmationKey"] = "destroy" }, "lab.identity.invalid"),
+            ("research_lab_checkpoint_list", new() { ["labId"] = id }, "lab.identity.invalid"),
+            ("research_lab_checkpoint_create", new() { ["labId"] = id, ["name"] = "fixture" }, "lab.identity.invalid"),
+            ("research_lab_checkpoint_restore", new() { ["labId"] = id, ["checkpointId"] = Guid.NewGuid(), ["confirmationKey"] = "restore" }, "lab.identity.invalid"),
+            ("research_lab_checkpoint_delete", new() { ["labId"] = id, ["checkpointId"] = Guid.NewGuid(), ["confirmationKey"] = "deleteCheckpoint" }, "lab.identity.invalid")
+        })
+        {
+            CallToolResult result = await client.CallToolAsync(name, args, cancellationToken: timeout.Token);
+            Assert.IsTrue(result.IsError == true, name);
+            StringAssert.Contains(result.StructuredContent!.Value.GetRawText(), error, name);
+        }
+
+        var missing = await client.CallToolAsync("research_run_get",
+            new Dictionary<string, object?> { ["runId"] = Guid.CreateVersion7().ToString("D") },
+            cancellationToken: timeout.Token);
+        Assert.IsTrue(missing.IsError == true);
+        StringAssert.Contains(missing.StructuredContent!.Value.GetRawText(), "run.notFound");
+    }
+
+    [TestMethod]
     public async Task StdioListsContractsReturnsStructuredDataAndFiltersTools()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));

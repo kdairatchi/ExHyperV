@@ -23,13 +23,18 @@ public sealed class ResearchLabService : IResearchLabService
 
     private readonly ResearchSettings settings;
     private readonly ILabHyperVBackend backend;
+    private readonly IResearchPathProbe pathProbe;
 
     /// <summary>Create a service rooted at <see cref="ResearchSettings.Default"/>.</summary>
     public ResearchLabService(ILabHyperVBackend backend) : this(ResearchSettings.Default, backend) { }
 
     /// <summary>Create a service rooted at <paramref name="settings"/> with the given backend.</summary>
     public ResearchLabService(ResearchSettings settings, ILabHyperVBackend backend)
+        : this(settings, backend, ResearchPathProbe.Instance) { }
+
+    internal ResearchLabService(ResearchSettings settings, ILabHyperVBackend backend, IResearchPathProbe pathProbe)
     {
+        this.pathProbe = pathProbe;
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(backend);
         this.settings = settings;
@@ -45,10 +50,15 @@ public sealed class ResearchLabService : IResearchLabService
                 kind: ApiErrorKind.InvalidArgument);
 
         string labId = Guid.CreateVersion7().ToString("D");
+        // Resolve the freshly-generated id to produce the canonical owned
+        // folder; Plan is the first filesystem touch for this lab.
+        ApiResponse<ResolvedResearchPath> labPath = ResearchIdentity.ResolveLab(settings, labId);
+        if (!labPath.Success || labPath.Data is null)
+            return ApiResponse<Lab>.Fail(labPath.Error!, kind: labPath.ErrorKind, exception: labPath.Exception);
         DateTime now = DateTime.UtcNow;
-        string workspace = GetWorkspaceFolder(labId);
+        string workspace = labPath.Data.OwnedFolder;
         string diffDiskPath = Path.Combine(workspace, DifferencingDiskFileName);
-        string vmName = $"ExHyperV-Research-{labId}";
+        string vmName = GetVmName(labId);
 
         Lab lab = new(
             LabId: labId,
@@ -98,7 +108,12 @@ public sealed class ResearchLabService : IResearchLabService
             return ApiResponse<Lab>.Fail(errored.StateReason!, kind: ApiErrorKind.Unsupported);
         }
 
-        Directory.CreateDirectory(GetWorkspaceFolder(labId));
+        // Use the canonical workspace path resolved against the lab's
+        // manifest-bound id (loaded above by GetAsync).
+        ApiResponse<ResolvedResearchPath> createPath = ResearchIdentity.ResolveLab(settings, lab.LabId);
+        if (!createPath.Success || createPath.Data is null)
+            return ApiResponse<Lab>.Fail(createPath.Error!, kind: createPath.ErrorKind, exception: createPath.Exception);
+        Directory.CreateDirectory(createPath.Data.OwnedFolder);
 
         // Step 1: create differencing disk.
         ApiResponse diffResult = await backend.CreateDifferencingDiskAsync(lab.BaseImagePath, lab.DifferencingDiskPath, cancellationToken).ConfigureAwait(false);
@@ -115,11 +130,13 @@ public sealed class ResearchLabService : IResearchLabService
         }
 
         // Step 2: create VM. Resources were pinned at plan time from the resolved profile.
-        ApiResponse vmResult = await backend.CreateVmAsync(lab.VmName, lab.DifferencingDiskPath, lab.Vcpu, lab.MemoryMiB, lab.SwitchId, cancellationToken).ConfigureAwait(false);
-        if (!vmResult.Success)
+        ApiResponse<LabResourceBinding> vmResult = await backend.CreateVmAsync(lab.VmName, lab.DifferencingDiskPath, lab.Vcpu, lab.MemoryMiB, lab.SwitchId, cancellationToken).ConfigureAwait(false);
+        if (!vmResult.Success || vmResult.Data is null)
         {
             // Cleanup: delete the diff disk we just created. Best-effort —
             // record cleanup failure in the state reason if it also fails.
+            if (vmResult.ErrorKind == ApiErrorKind.OutcomeUnknown)
+                return ApiResponse<Lab>.FromFailure(vmResult);
             ApiResponse cleanup = await backend.DeleteDiskAsync(lab.DifferencingDiskPath, cancellationToken).ConfigureAwait(false);
             string compound = cleanup.Success
                 ? $"lab.vm.createFailed: {vmResult.Error}"
@@ -136,6 +153,7 @@ public sealed class ResearchLabService : IResearchLabService
 
         Lab provisioned = lab with
         {
+            Resources = vmResult.Data,
             State = LabState.Provisioned,
             StateReason = null,
             LastTransitionAtUtc = DateTime.UtcNow,
@@ -155,7 +173,9 @@ public sealed class ResearchLabService : IResearchLabService
                 $"lab.start.wrongState: Start requires Provisioned or Stopped (currently {lab.State}).",
                 kind: ApiErrorKind.InvalidState);
 
-        ApiResponse result = await backend.StartVmAsync(lab.VmName, cancellationToken).ConfigureAwait(false);
+        var owned = await GetBoundVmAsync(lab, allowMissing: false, cancellationToken).ConfigureAwait(false);
+        if (!owned.Success) return ApiResponse<Lab>.FromFailure(owned);
+        ApiResponse result = await backend.StartVmAsync(owned.Data, cancellationToken).ConfigureAwait(false);
         if (!result.Success)
             return ApiResponse<Lab>.Fail(
                 $"lab.start.backendFailed: {result.Error}",
@@ -180,7 +200,9 @@ public sealed class ResearchLabService : IResearchLabService
                 $"lab.stop.wrongState: Stop requires Running (currently {lab.State}).",
                 kind: ApiErrorKind.InvalidState);
 
-        ApiResponse result = await backend.StopVmAsync(lab.VmName, cancellationToken).ConfigureAwait(false);
+        var owned = await GetBoundVmAsync(lab, allowMissing: false, cancellationToken).ConfigureAwait(false);
+        if (!owned.Success) return ApiResponse<Lab>.FromFailure(owned);
+        ApiResponse result = await backend.StopVmAsync(owned.Data, cancellationToken).ConfigureAwait(false);
         if (!result.Success)
             return ApiResponse<Lab>.Fail(
                 $"lab.stop.backendFailed: {result.Error}",
@@ -209,20 +231,48 @@ public sealed class ResearchLabService : IResearchLabService
         // Idempotent: a second destroy on an already-Destroyed lab is a success.
         if (lab.State == LabState.Destroyed) return ApiResponse<Lab>.Ok(lab);
 
+        // Resolve the owned workspace from the loaded lab's canonical id —
+        // GetAsync has already bound the id to the manifest's LabId; use that
+        // bound result (not the caller-supplied string) for the deletion
+        // target.
+        ApiResponse<ResolvedResearchPath> resolvedForDestroy = ResearchIdentity.ResolveLab(settings, lab.LabId);
+        if (!resolvedForDestroy.Success || resolvedForDestroy.Data is null)
+            return ApiResponse<Lab>.Fail(resolvedForDestroy.Error!, kind: resolvedForDestroy.ErrorKind, exception: resolvedForDestroy.Exception);
+
         // Best-effort teardown. A failure in any backend call is logged into
         // StateReason but does not stop the transition to Destroyed, because
         // the researcher's intent is unambiguous.
         List<string> failures = [];
 
-        ApiResponse vm = await backend.DestroyVmAsync(lab.VmName, cancellationToken).ConfigureAwait(false);
-        if (!vm.Success) failures.Add($"VM destroy: {vm.Error}");
+        if (lab.Resources is null)
+        {
+            // A plan has no VM or disk to authorize. Leave the rest of the
+            // workspace untouched when there is no live resource binding.
+            return ApiResponse<Lab>.FromFailure(MissingBinding(lab.LabId));
+        }
+        else
+        {
+            var owned = await GetBoundVmAsync(lab, allowMissing: true, cancellationToken).ConfigureAwait(false);
+            if (!owned.Success) return ApiResponse<Lab>.FromFailure(owned);
 
-        ApiResponse disk = await backend.DeleteDiskAsync(lab.DifferencingDiskPath, cancellationToken).ConfigureAwait(false);
-        if (!disk.Success) failures.Add($"disk delete: {disk.Error}");
+            ApiResponse vm = await backend.DestroyVmAsync(owned.Data, cancellationToken).ConfigureAwait(false);
+            if (!vm.Success) return ApiResponse<Lab>.FromFailure(vm);
+
+            var stillOwned = await GetBoundVmAsync(lab, allowMissing: true, cancellationToken).ConfigureAwait(false);
+            if (!stillOwned.Success) return ApiResponse<Lab>.FromFailure(stillOwned);
+
+            ApiResponse disk = await backend.DeleteDiskAsync(lab.DifferencingDiskPath, cancellationToken).ConfigureAwait(false);
+            if (!disk.Success) return ApiResponse<Lab>.FromFailure(disk);
+        }
 
         // Workspace folder — the lab's own directory. Does not touch the base image.
-        string workspace = GetWorkspaceFolder(labId);
-        try { if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true); }
+        string workspace = resolvedForDestroy.Data.OwnedFolder;
+        try
+        {
+            ResearchPathProbe.Inspect(pathProbe, workspace);
+            if (!await ExHyperV.Services.VmPurgeFileSafety.DeleteDirectoryTreeNoReparseAsync(workspace).ConfigureAwait(false))
+                failures.Add("workspace delete: cleanup was refused.");
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             failures.Add($"workspace delete: {ex.Message}");
@@ -238,35 +288,58 @@ public sealed class ResearchLabService : IResearchLabService
         // After folder deletion, the manifest no longer exists. For the
         // audit-trail, re-create the workspace folder and write the final
         // manifest. The disk is gone; the folder now holds only lab.json.
-        Directory.CreateDirectory(workspace);
         return await WriteAsync(destroyed, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
     public async Task<ApiResponse<Lab>> GetAsync(string labId, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(labId))
-            return ApiResponse<Lab>.Fail("lab.labId.required: labId must not be empty.",
-                kind: ApiErrorKind.InvalidArgument);
+        ApiResponse<ResolvedResearchPath> resolved = ResearchIdentity.ResolveLab(settings, labId);
+        if (!resolved.Success || resolved.Data is null)
+            return ApiResponse<Lab>.Fail(resolved.Error!, kind: resolved.ErrorKind, exception: resolved.Exception);
 
-        string manifestPath = GetManifestPath(labId);
-        if (!File.Exists(manifestPath))
-            return ApiResponse<Lab>.Fail($"lab.notFound: no manifest for labId '{labId}'.",
-                kind: ApiErrorKind.NotFound);
-
+        string manifestPath = Path.Combine(resolved.Data.OwnedFolder, ManifestFileName);
         try
         {
+            if (ResearchPathProbe.Inspect(pathProbe, manifestPath) is not FileAttributes attributes ||
+                (attributes & FileAttributes.Directory) != 0)
+                return ApiResponse<Lab>.Fail($"lab.notFound: no manifest for labId '{resolved.Data.CanonicalId}'.",
+                    kind: ApiErrorKind.NotFound);
             await using FileStream stream = File.OpenRead(manifestPath);
             Lab? lab = await JsonSerializer.DeserializeAsync(stream, LabJsonContext.Default.Lab, cancellationToken).ConfigureAwait(false);
             if (lab is null)
-                return ApiResponse<Lab>.Fail($"lab.manifest.null: manifest for '{labId}' deserialised to null.",
+                return ApiResponse<Lab>.Fail($"lab.manifest.null: manifest for '{resolved.Data.CanonicalId}' deserialised to null.",
                     kind: ApiErrorKind.InvalidArgument);
+            // Ownership binding: refuse a planted manifest whose embedded id
+            // does not match the resolved canonical id. NotFound surface
+            // deliberately — enumeration must not reveal planted paths.
+            if (!string.Equals(lab.LabId, resolved.Data.CanonicalId, StringComparison.Ordinal))
+                return ApiResponse<Lab>.Fail(
+                    ResearchIdentity.IdentityMismatchError("lab", resolved.Data.CanonicalId),
+                    kind: ApiErrorKind.NotFound);
+            // Resource-identity binding: the manifest's declared VM name and
+            // differencing-disk path must match what Plan would have minted
+            // for this canonical id. A planted manifest with another lab's
+            // vmName/diskPath must not cause this lab's operations (Destroy,
+            // Start, Stop, Checkpoint) to reach into another lab's resources.
+            string ownedDiskPath = Path.Combine(resolved.Data.OwnedFolder, DifferencingDiskFileName);
+            if (!string.Equals(lab.VmName, GetVmName(resolved.Data.CanonicalId), StringComparison.Ordinal) ||
+                !string.Equals(lab.DifferencingDiskPath, ownedDiskPath, StringComparison.Ordinal))
+                return ApiResponse<Lab>.Fail(
+                    $"lab.resource.identityMismatch: VM or disk does not belong to lab '{resolved.Data.CanonicalId}'.",
+                    kind: ApiErrorKind.NotFound);
+            ResearchPathProbe.Inspect(pathProbe, ownedDiskPath);
             return ApiResponse<Lab>.Ok(lab);
         }
         catch (JsonException ex)
         {
             return ApiResponse<Lab>.Fail($"lab.manifest.malformed: {ex.Message}",
                 kind: ApiErrorKind.InvalidArgument, exception: ex);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ApiResponse<Lab>.Fail("lab.manifest.accessDenied: could not safely read the lab manifest or disk path.",
+                exception: ex, kind: ApiErrorKind.AccessDenied);
         }
     }
 
@@ -288,7 +361,9 @@ public sealed class ResearchLabService : IResearchLabService
                 kind: ApiErrorKind.InvalidState);
 
         // Enforce MaxCheckpointsPerLab before reaching the backend.
-        ApiResponse<IReadOnlyList<BackendCheckpoint>> existing = await backend.ListCheckpointsAsync(lab.VmName, cancellationToken).ConfigureAwait(false);
+        var owned = await GetBoundVmAsync(lab, allowMissing: false, cancellationToken).ConfigureAwait(false);
+        if (!owned.Success) return ApiResponse<LabCheckpoint>.FromFailure(owned);
+        ApiResponse<IReadOnlyList<BackendCheckpoint>> existing = await backend.ListCheckpointsAsync(owned.Data, cancellationToken).ConfigureAwait(false);
         if (!existing.Success) return ApiResponse<LabCheckpoint>.Fail(
             $"lab.checkpoint.listFailed: {existing.Error}", kind: existing.ErrorKind);
         int cap = settings.Limits.MaxCheckpointsPerLab;
@@ -302,12 +377,12 @@ public sealed class ResearchLabService : IResearchLabService
                 $"lab.checkpoint.nameConflict: lab '{labId}' already has a checkpoint named '{name}'.",
                 kind: ApiErrorKind.Conflict);
 
-        ApiResponse<Guid> create = await backend.CreateCheckpointAsync(lab.VmName, name, kind, cancellationToken).ConfigureAwait(false);
+        ApiResponse<Guid> create = await backend.CreateCheckpointAsync(owned.Data, name, kind, cancellationToken).ConfigureAwait(false);
         if (!create.Success) return ApiResponse<LabCheckpoint>.Fail(
             $"lab.checkpoint.createFailed: {create.Error}", kind: create.ErrorKind);
 
         // Read back the record so timestamp + parent are authoritative from Hyper-V.
-        ApiResponse<IReadOnlyList<BackendCheckpoint>> after = await backend.ListCheckpointsAsync(lab.VmName, cancellationToken).ConfigureAwait(false);
+        ApiResponse<IReadOnlyList<BackendCheckpoint>> after = await backend.ListCheckpointsAsync(owned.Data, cancellationToken).ConfigureAwait(false);
         if (!after.Success) return ApiResponse<LabCheckpoint>.Fail(
             $"lab.checkpoint.listAfterCreateFailed: {after.Error}", kind: after.ErrorKind);
         BackendCheckpoint? row = after.Data!.FirstOrDefault(c => c.Id == create.Data);
@@ -326,7 +401,9 @@ public sealed class ResearchLabService : IResearchLabService
             return ApiResponse<IReadOnlyList<LabCheckpoint>>.Fail(loaded.Error!, kind: loaded.ErrorKind);
         Lab lab = loaded.Data;
 
-        ApiResponse<IReadOnlyList<BackendCheckpoint>> result = await backend.ListCheckpointsAsync(lab.VmName, cancellationToken).ConfigureAwait(false);
+        var owned = await GetBoundVmAsync(lab, allowMissing: false, cancellationToken).ConfigureAwait(false);
+        if (!owned.Success) return ApiResponse<IReadOnlyList<LabCheckpoint>>.FromFailure(owned);
+        ApiResponse<IReadOnlyList<BackendCheckpoint>> result = await backend.ListCheckpointsAsync(owned.Data, cancellationToken).ConfigureAwait(false);
         if (!result.Success) return ApiResponse<IReadOnlyList<LabCheckpoint>>.Fail(
             $"lab.checkpoint.listFailed: {result.Error}", kind: result.ErrorKind);
         IReadOnlyList<LabCheckpoint> mapped = result.Data!
@@ -353,7 +430,9 @@ public sealed class ResearchLabService : IResearchLabService
                 $"lab.checkpoint.restore.wrongState: Restore requires Provisioned, Running or Stopped (currently {lab.State}).",
                 kind: ApiErrorKind.InvalidState);
 
-        ApiResponse restore = await backend.RestoreCheckpointAsync(lab.VmName, checkpointId, cancellationToken).ConfigureAwait(false);
+        var owned = await GetBoundVmAsync(lab, allowMissing: false, cancellationToken).ConfigureAwait(false);
+        if (!owned.Success) return ApiResponse<Lab>.FromFailure(owned);
+        ApiResponse restore = await backend.RestoreCheckpointAsync(owned.Data, checkpointId, cancellationToken).ConfigureAwait(false);
         if (!restore.Success) return ApiResponse<Lab>.Fail(
             $"lab.checkpoint.restore.backendFailed: {restore.Error}", kind: restore.ErrorKind);
 
@@ -379,7 +458,9 @@ public sealed class ResearchLabService : IResearchLabService
             return ApiResponse.Fail(loaded.Error!, kind: loaded.ErrorKind);
         Lab lab = loaded.Data;
 
-        ApiResponse result = await backend.DeleteCheckpointAsync(lab.VmName, checkpointId, cancellationToken).ConfigureAwait(false);
+        var owned = await GetBoundVmAsync(lab, allowMissing: false, cancellationToken).ConfigureAwait(false);
+        if (!owned.Success) return ApiResponse.FromFailure(owned);
+        ApiResponse result = await backend.DeleteCheckpointAsync(owned.Data, checkpointId, cancellationToken).ConfigureAwait(false);
         if (!result.Success) return ApiResponse.Fail(
             $"lab.checkpoint.delete.backendFailed: {result.Error}", kind: result.ErrorKind);
         return ApiResponse.Ok();
@@ -388,26 +469,47 @@ public sealed class ResearchLabService : IResearchLabService
     /// <inheritdoc/>
     public IReadOnlyList<string> ListIds()
     {
-        string root = settings.Paths.Workspaces;
-        if (!Directory.Exists(root)) return [];
+        string root = Path.GetFullPath(settings.Paths.Workspaces);
+        if (ResearchPathProbe.Inspect(pathProbe, root) is not FileAttributes attributes ||
+            (attributes & FileAttributes.Directory) == 0) return [];
 
         List<string> ids = [];
         foreach (string dir in Directory.EnumerateDirectories(root))
         {
-            if (File.Exists(Path.Combine(dir, ManifestFileName)))
-                ids.Add(Path.GetFileName(dir));
+            string id = Path.GetFileName(dir);
+            if (GetAsync(id).GetAwaiter().GetResult().Success)
+                ids.Add(id);
         }
         ids.Sort(StringComparer.Ordinal);
         return ids;
     }
 
+    private static string GetVmName(string labId) => $"ExHyperV-Research-{labId}";
+
+    private static ApiResponse<Guid> MissingBinding(string labId) =>
+        ApiResponse<Guid>.Fail($"lab.resource.identityMismatch: no verified resource binding for lab '{labId}'.",
+            kind: ApiErrorKind.NotFound);
+
+    private async Task<ApiResponse<Guid>> GetBoundVmAsync(Lab lab, bool allowMissing, CancellationToken cancellationToken)
+    {
+        if (lab.Resources is not { } resources || resources.VmId == Guid.Empty || string.IsNullOrWhiteSpace(resources.DiskIdentity))
+            return MissingBinding(lab.LabId);
+
+        ApiResponse verified = await backend.VerifyOwnershipAsync(lab, allowMissing, cancellationToken).ConfigureAwait(false);
+        return verified.Success ? ApiResponse<Guid>.Ok(resources.VmId) : ApiResponse<Guid>.FromFailure(verified);
+    }
+
     private async Task<ApiResponse<Lab>> WriteAsync(Lab lab, CancellationToken cancellationToken)
     {
+        ApiResponse<ResolvedResearchPath> resolved = ResearchIdentity.ResolveLab(settings, lab.LabId);
+        if (!resolved.Success || resolved.Data is null)
+            return ApiResponse<Lab>.Fail(resolved.Error!, kind: resolved.ErrorKind, exception: resolved.Exception);
+
         try
         {
-            string folder = GetWorkspaceFolder(lab.LabId);
-            Directory.CreateDirectory(folder);
-            string manifestPath = Path.Combine(folder, ManifestFileName);
+            string manifestPath = Path.Combine(resolved.Data.OwnedFolder, ManifestFileName);
+            ResearchPathProbe.Inspect(pathProbe, manifestPath);
+            Directory.CreateDirectory(resolved.Data.OwnedFolder);
             await using (FileStream stream = File.Create(manifestPath))
             {
                 await JsonSerializer.SerializeAsync(stream, lab, LabJsonContext.Default.Lab, cancellationToken).ConfigureAwait(false);
@@ -425,7 +527,4 @@ public sealed class ResearchLabService : IResearchLabService
                 kind: ApiErrorKind.AccessDenied, exception: ex);
         }
     }
-
-    private string GetWorkspaceFolder(string labId) => Path.Combine(settings.Paths.Workspaces, labId);
-    private string GetManifestPath(string labId) => Path.Combine(GetWorkspaceFolder(labId), ManifestFileName);
 }

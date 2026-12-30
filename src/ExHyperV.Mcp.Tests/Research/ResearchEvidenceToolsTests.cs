@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using ExHyperV.Mcp.Hosting;
@@ -72,10 +73,22 @@ public sealed class ResearchEvidenceToolsTests
             var exec = await runTools.Execute(runId, subjectPath);
             Assert.IsFalse(exec.IsError == true, exec.StructuredContent?.GetRawText());
 
+            // A structurally valid Completion from a different run must refuse publication.
+            string bundleRoot = Path.Combine(settings.Paths.Evidence, runId);
+            string completionPath = Path.Combine(bundleRoot, ResearchCompletionStore.CompletionFileName);
+            string original = await File.ReadAllTextAsync(completionPath);
+            JsonObject completion = JsonNode.Parse(original)!.AsObject();
+            completion["runId"] = Guid.CreateVersion7().ToString("D");
+            await File.WriteAllTextAsync(completionPath, completion.ToJsonString());
+            var mismatch = await evidenceTools.Finalize(runId);
+            Assert.IsTrue(mismatch.IsError == true);
+            StringAssert.Contains(mismatch.StructuredContent!.Value.GetRawText(), "completion.identity.mismatch");
+            Assert.IsFalse(File.Exists(Path.Combine(bundleRoot, ResearchEvidenceBundleWriter.ManifestSha256FileName)));
+            await File.WriteAllTextAsync(completionPath, original);
+
             // Finalize: must commit the bundle and return a receipt.
             var finalizeResult = await evidenceTools.Finalize(runId);
             Assert.IsFalse(finalizeResult.IsError == true, finalizeResult.StructuredContent?.GetRawText());
-            string bundleRoot = Path.Combine(settings.Paths.Evidence, runId);
             Assert.IsTrue(File.Exists(Path.Combine(bundleRoot, ResearchEvidenceBundleWriter.ManifestSha256FileName)),
                 "After finalize the commit witness must exist.");
 

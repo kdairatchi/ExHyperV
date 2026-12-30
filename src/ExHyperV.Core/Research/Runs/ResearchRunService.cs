@@ -20,13 +20,18 @@ public sealed class ResearchRunService : IResearchRunService
     public const string ManifestFileName = "run.json";
 
     private readonly ResearchSettings settings;
+    private readonly IResearchPathProbe pathProbe;
 
     /// <summary>Create a service rooted at <see cref="ResearchSettings.Default"/>.</summary>
     public ResearchRunService() : this(ResearchSettings.Default) { }
 
     /// <summary>Create a service rooted at <paramref name="settings"/>.</summary>
     public ResearchRunService(ResearchSettings settings)
+        : this(settings, ResearchPathProbe.Instance) { }
+
+    internal ResearchRunService(ResearchSettings settings, IResearchPathProbe pathProbe)
     {
+        this.pathProbe = pathProbe;
         ArgumentNullException.ThrowIfNull(settings);
         this.settings = settings;
     }
@@ -35,9 +40,13 @@ public sealed class ResearchRunService : IResearchRunService
     public async Task<ApiResponse<Run>> PlanAsync(ResolvedProfile resolved, string labId, IReadOnlyList<ProfileValidationFinding>? findings = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(resolved);
-        if (string.IsNullOrWhiteSpace(labId))
-            return ApiResponse<Run>.Fail("run.labId.required: labId must not be empty.",
-                kind: ApiErrorKind.InvalidArgument);
+        // The labId is a cross-service reference that will later be used by
+        // the lab service as a filesystem key. Validate here so a planted
+        // reference cannot be persisted.
+        ApiResponse<ResolvedResearchPath> labResolved = ResearchIdentity.ResolveLab(settings, labId);
+        if (!labResolved.Success || labResolved.Data is null)
+            return ApiResponse<Run>.Fail(labResolved.Error!, kind: labResolved.ErrorKind, exception: labResolved.Exception);
+        labId = labResolved.Data.CanonicalId;
 
         string runId = Guid.CreateVersion7().ToString("D");
         DateTime now = DateTime.UtcNow;
@@ -64,22 +73,29 @@ public sealed class ResearchRunService : IResearchRunService
     /// <inheritdoc/>
     public async Task<ApiResponse<Run>> GetAsync(string runId, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(runId))
-            return ApiResponse<Run>.Fail("run.runId.required: runId must not be empty.",
-                kind: ApiErrorKind.InvalidArgument);
+        ApiResponse<ResolvedResearchPath> resolved = ResearchIdentity.ResolveRun(settings, runId);
+        if (!resolved.Success || resolved.Data is null)
+            return ApiResponse<Run>.Fail(resolved.Error!, kind: resolved.ErrorKind, exception: resolved.Exception);
 
-        string manifestPath = GetManifestPath(runId);
-        if (!File.Exists(manifestPath))
-            return ApiResponse<Run>.Fail($"run.notFound: no manifest for runId '{runId}'.",
-                kind: ApiErrorKind.NotFound);
-
+        string manifestPath = Path.Combine(resolved.Data.OwnedFolder, ManifestFileName);
         try
         {
+            if (ResearchPathProbe.Inspect(pathProbe, manifestPath) is not FileAttributes attributes ||
+                (attributes & FileAttributes.Directory) != 0)
+                return ApiResponse<Run>.Fail($"run.notFound: no manifest for runId '{resolved.Data.CanonicalId}'.",
+                    kind: ApiErrorKind.NotFound);
             await using FileStream stream = File.OpenRead(manifestPath);
             Run? run = await JsonSerializer.DeserializeAsync(stream, RunJsonContext.Default.Run, cancellationToken).ConfigureAwait(false);
             if (run is null)
-                return ApiResponse<Run>.Fail($"run.manifest.null: manifest for '{runId}' deserialised to null.",
+                return ApiResponse<Run>.Fail($"run.manifest.null: manifest for '{resolved.Data.CanonicalId}' deserialised to null.",
                     kind: ApiErrorKind.InvalidArgument);
+            // Ownership binding: refuse a planted manifest whose embedded id
+            // does not match the resolved canonical id. NotFound surface
+            // deliberately — enumeration must not reveal planted paths.
+            if (!string.Equals(run.RunId, resolved.Data.CanonicalId, StringComparison.Ordinal))
+                return ApiResponse<Run>.Fail(
+                    ResearchIdentity.IdentityMismatchError("run", resolved.Data.CanonicalId),
+                    kind: ApiErrorKind.NotFound);
             return ApiResponse<Run>.Ok(run);
         }
         catch (JsonException ex)
@@ -87,19 +103,26 @@ public sealed class ResearchRunService : IResearchRunService
             return ApiResponse<Run>.Fail($"run.manifest.malformed: {ex.Message}",
                 kind: ApiErrorKind.InvalidArgument, exception: ex);
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ApiResponse<Run>.Fail("run.manifest.accessDenied: could not safely read the run manifest.",
+                exception: ex, kind: ApiErrorKind.AccessDenied);
+        }
     }
 
     /// <inheritdoc/>
     public IReadOnlyList<string> ListRunIds()
     {
-        string root = settings.Paths.Evidence;
-        if (!Directory.Exists(root)) return [];
+        string root = Path.GetFullPath(settings.Paths.Evidence);
+        if (ResearchPathProbe.Inspect(pathProbe, root) is not FileAttributes attributes ||
+            (attributes & FileAttributes.Directory) == 0) return [];
 
         List<string> ids = [];
         foreach (string dir in Directory.EnumerateDirectories(root))
         {
-            if (File.Exists(Path.Combine(dir, ManifestFileName)))
-                ids.Add(Path.GetFileName(dir));
+            string id = Path.GetFileName(dir);
+            if (GetAsync(id).GetAwaiter().GetResult().Success)
+                ids.Add(id);
         }
         ids.Sort(StringComparer.Ordinal);
         return ids;
@@ -324,11 +347,15 @@ public sealed class ResearchRunService : IResearchRunService
 
     private async Task<ApiResponse<Run>> WriteAsync(Run run, CancellationToken cancellationToken)
     {
+        ApiResponse<ResolvedResearchPath> resolved = ResearchIdentity.ResolveRun(settings, run.RunId);
+        if (!resolved.Success || resolved.Data is null)
+            return ApiResponse<Run>.Fail(resolved.Error!, kind: resolved.ErrorKind, exception: resolved.Exception);
+
         try
         {
-            string folder = GetRunFolder(run.RunId);
-            Directory.CreateDirectory(folder);
-            string manifestPath = Path.Combine(folder, ManifestFileName);
+            string manifestPath = Path.Combine(resolved.Data.OwnedFolder, ManifestFileName);
+            ResearchPathProbe.Inspect(pathProbe, manifestPath);
+            Directory.CreateDirectory(resolved.Data.OwnedFolder);
             await using (FileStream stream = File.Create(manifestPath))
             {
                 await JsonSerializer.SerializeAsync(stream, run, RunJsonContext.Default.Run, cancellationToken).ConfigureAwait(false);
@@ -346,7 +373,4 @@ public sealed class ResearchRunService : IResearchRunService
                 kind: ApiErrorKind.AccessDenied, exception: ex);
         }
     }
-
-    private string GetRunFolder(string runId) => Path.Combine(settings.Paths.Evidence, runId);
-    private string GetManifestPath(string runId) => Path.Combine(GetRunFolder(runId), ManifestFileName);
 }

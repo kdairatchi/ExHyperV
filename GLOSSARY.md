@@ -47,3 +47,28 @@ run id. The claim is acquired before any adapter is invoked and refused for
 a duplicate or concurrent attempt on the same run id. Claims prevent two
 execute calls from racing and producing incoherent [[Completion]] records;
 refusal is reported with a conflict error, not a retry.
+
+## Canonical identity
+
+The single accepted identifier for a research run or lab. References to the
+same run or lab share this identity.
+
+## Owned folder
+
+The directory assigned to one canonical identity under its research storage
+root. A run owns an evidence folder, and a lab owns a workspace folder.
+
+## Resource identity binding
+
+The relationship between a lab's canonical identity and the VM and
+differencing disk assigned to that lab.
+
+## Completion identity binding
+
+The relationship between a Completion and the canonical identity of the
+run whose execution it records.
+
+## Identity mismatch
+
+A disagreement between the selected canonical identity and the identity
+declared by a stored record or implied by its bound resources.

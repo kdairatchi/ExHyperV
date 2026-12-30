@@ -48,10 +48,13 @@ public sealed class ResearchRunTools(
         [Description("Lab id the run is bound to.")] string labId,
         CancellationToken cancellationToken = default) => ToolReply.Run(async () =>
     {
+        ApiResponse<ResolvedResearchPath> lab = ResearchIdentity.ResolveLab(settings, labId);
+        if (!lab.Success || lab.Data is null)
+            return ToolReply.From(ApiResponse<Run>.Fail(lab.Error!, kind: lab.ErrorKind, exception: lab.Exception));
         ApiResponse<ResolvedProfile> resolved = await resolver.ResolveAsync(profileId, cancellationToken);
         if (!resolved.Success || resolved.Data is null)
             return ToolReply.From(ApiResponse<Run>.Fail(resolved.Error!, kind: resolved.ErrorKind));
-        return ToolReply.From(await runService.PlanAsync(resolved.Data, labId, findings: null, cancellationToken));
+        return ToolReply.From(await runService.PlanAsync(resolved.Data, lab.Data.CanonicalId, findings: null, cancellationToken));
     });
 
     [CoreBinding(typeof(IResearchRunService), nameof(IResearchRunService.AddConfirmationAsync), typeof(string), typeof(string), typeof(string), typeof(CancellationToken))]
@@ -91,7 +94,16 @@ public sealed class ResearchRunTools(
         [Description("Absolute path to the primary target file or directory for the adapter.")] string targetPath,
         CancellationToken cancellationToken = default) => ToolReply.Run(async () =>
     {
-        ApiResponse<Run> loaded = await runService.GetAsync(runId, cancellationToken);
+        // Route the caller-supplied runId through the canonical resolver
+        // instead of recomputing the bundle path here — defence in depth
+        // beyond runService.GetAsync's own guard.
+        ApiResponse<ResolvedResearchPath> resolvedRun = ResearchIdentity.ResolveRun(settings, runId);
+        if (!resolvedRun.Success || resolvedRun.Data is null)
+            return ToolReply.From(ApiResponse<ResearchRunCompletion>.Fail(
+                resolvedRun.Error!, kind: resolvedRun.ErrorKind, exception: resolvedRun.Exception));
+        string canonicalRunId = resolvedRun.Data.CanonicalId;
+
+        ApiResponse<Run> loaded = await runService.GetAsync(canonicalRunId, cancellationToken);
         if (!loaded.Success || loaded.Data is null)
             return ToolReply.From(ApiResponse<ResearchRunCompletion>.Fail(loaded.Error!, kind: loaded.ErrorKind));
 
@@ -100,9 +112,8 @@ public sealed class ResearchRunTools(
         if (!resolved.Success || resolved.Data is null)
             return ToolReply.From(ApiResponse<ResearchRunCompletion>.Fail(resolved.Error!, kind: resolved.ErrorKind));
 
-        string bundleRoot = Path.Combine(settings.Paths.Evidence, runId);
         AdapterInput primary = new(targetPath, new Dictionary<string, string>());
-        return ToolReply.From(await runner.ExecuteAsync(runId, resolved.Data, primary, bundleRoot, cancellationToken));
+        return ToolReply.From(await runner.ExecuteAsync(canonicalRunId, resolved.Data, primary, resolvedRun.Data.OwnedFolder, cancellationToken));
     });
 
     [CoreBinding(typeof(IResearchRunService), nameof(IResearchRunService.GetAsync), typeof(string), typeof(CancellationToken))]

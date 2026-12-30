@@ -19,24 +19,44 @@ namespace ExHyperV.Research;
 /// </remarks>
 public sealed class DefaultLabHyperVBackend : ILabHyperVBackend
 {
+    private readonly Func<Guid, Task<ApiResponse<string>>> readVmHome;
+
+    /// <summary>Creates a backend for the local Hyper-V host.</summary>
+    public DefaultLabHyperVBackend() : this(ReadVmHomeAsync) { }
+
+    internal DefaultLabHyperVBackend(Func<Guid, Task<ApiResponse<string>>> readVmHome)
+        => this.readVmHome = readVmHome;
+
     /// <inheritdoc />
     public Task<ApiResponse> CreateDifferencingDiskAsync(string baseImagePath, string diffDiskPath, CancellationToken cancellationToken = default)
         => VmStorageService.CreateDifferencingDiskAsync(diffDiskPath, baseImagePath, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<ApiResponse> CreateVmAsync(string vmName, string diffDiskPath, int vcpu, int memoryMiB, string? switchId, CancellationToken cancellationToken = default)
+    public async Task<ApiResponse<LabResourceBinding>> CreateVmAsync(string vmName, string diffDiskPath, int vcpu, int memoryMiB, string? switchId, CancellationToken cancellationToken = default)
     {
         Guid? resolvedSwitchId = null;
         if (!string.IsNullOrWhiteSpace(switchId))
         {
             if (!Guid.TryParse(switchId, out var parsed) || parsed == Guid.Empty)
-                return ApiResponse.Fail($"lab.backend.createVm.invalidSwitchId: '{switchId}'", kind: ApiErrorKind.InvalidArgument);
+                return ApiResponse<LabResourceBinding>.Fail($"lab.backend.createVm.invalidSwitchId: '{switchId}'", kind: ApiErrorKind.InvalidArgument);
             resolvedSwitchId = parsed;
         }
 
         string? configRoot = Path.GetDirectoryName(Path.GetFullPath(diffDiskPath));
         if (string.IsNullOrEmpty(configRoot))
-            return ApiResponse.Fail($"lab.backend.createVm.invalidDiskPath: '{diffDiskPath}'", kind: ApiErrorKind.InvalidArgument);
+            return ApiResponse<LabResourceBinding>.Fail($"lab.backend.createVm.invalidDiskPath: '{diffDiskPath}'", kind: ApiErrorKind.InvalidArgument);
+
+        string diskIdentity;
+        try
+        {
+            ResearchPathProbe.Inspect(ResearchPathProbe.Instance, Path.GetFullPath(diffDiskPath));
+            diskIdentity = HostDiskResource.Image(diffDiskPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            return ApiResponse<LabResourceBinding>.Fail("lab.resource.diskIdentityUnavailable: could not bind the differencing disk.",
+                kind: ApiErrorKind.AccessDenied, exception: ex);
+        }
 
         var parameters = new VmCreationParameters
         {
@@ -56,43 +76,102 @@ public sealed class DefaultLabHyperVBackend : ILabHyperVBackend
 
         var result = await VmCreateService.CreateCancellableAsync(parameters, progress: null, cancellationToken).ConfigureAwait(false);
         if (!result.Success)
-            return ApiResponse.Fail(result.Error ?? "lab.backend.createVm.failed", kind: result.ErrorKind);
+            return ApiResponse<LabResourceBinding>.Fail(result.Error ?? "lab.backend.createVm.failed", kind: result.ErrorKind);
         if (result.NameAdjusted)
-            return ApiResponse.Fail(
+        {
+            if (result.VmId is not Guid adjustedId ||
+                (await VmDeleteService.DestroyVmAsync(result.ActualName ?? vmName, adjustedId).ConfigureAwait(false))
+                    .RegistrationState != VmRegistrationState.Unregistered)
+                return ApiResponse<LabResourceBinding>.Fail("lab.backend.createVm.rollbackUnknown: check the VM registration before cleanup.",
+                    kind: ApiErrorKind.OutcomeUnknown);
+            return ApiResponse<LabResourceBinding>.Fail(
                 $"lab.backend.createVm.nameCollision: requested='{vmName}', actual='{result.ActualName}'",
                 kind: ApiErrorKind.Conflict);
-        return ApiResponse.Ok();
+        }
+        return result.VmId is Guid vmId && vmId != Guid.Empty
+            ? ApiResponse<LabResourceBinding>.Ok(new(vmId, diskIdentity))
+            : ApiResponse<LabResourceBinding>.Fail("lab.resource.vmIdentityUnavailable: provisioning did not return a VM identity.",
+                kind: ApiErrorKind.OutcomeUnknown);
     }
 
     /// <inheritdoc />
-    public Task<ApiResponse> StartVmAsync(string vmName, CancellationToken cancellationToken = default)
-        => ExecutePowerAsync(vmName, VmPowerAction.Start, cancellationToken);
-
-    /// <inheritdoc />
-    public Task<ApiResponse> StopVmAsync(string vmName, CancellationToken cancellationToken = default)
-        => ExecutePowerAsync(vmName, VmPowerAction.Stop, cancellationToken);
-
-    /// <inheritdoc />
-    public async Task<ApiResponse> DestroyVmAsync(string vmName, CancellationToken cancellationToken = default)
+    public async Task<ApiResponse> VerifyOwnershipAsync(Lab lab, bool allowMissing, CancellationToken cancellationToken = default)
     {
-        var identity = await VmIdentity.ResolveAsync(vmName).ConfigureAwait(false);
-        if (!identity.Success)
+        if (lab.Resources is not { } binding || binding.VmId == Guid.Empty || string.IsNullOrWhiteSpace(binding.DiskIdentity))
+            return OwnershipMismatch(lab.LabId);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        try
         {
-            if (identity.ErrorKind == ApiErrorKind.NotFound) return ApiResponse.Ok();
-            return ApiResponse.Fail(identity.Error ?? "lab.backend.destroyVm.resolveFailed", kind: identity.ErrorKind);
+            var disk = ResearchPathProbe.Inspect(ResearchPathProbe.Instance, lab.DifferencingDiskPath);
+            if (disk is null ? !allowMissing :
+                (disk.Value & FileAttributes.Directory) != 0 ||
+                !string.Equals(HostDiskResource.Image(lab.DifferencingDiskPath), binding.DiskIdentity, StringComparison.Ordinal))
+                return OwnershipMismatch(lab.LabId);
+
+            string workspace = Path.GetDirectoryName(lab.DifferencingDiskPath)!;
+            string expectedHome = Path.Combine(workspace, lab.VmName);
+            var home = await readVmHome(binding.VmId).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!home.Success && home.ErrorKind != ApiErrorKind.NotFound)
+                return ApiResponse.FromFailure(home);
+            if (!home.HasData)
+            {
+                if (!allowMissing) return OwnershipMismatch(lab.LabId);
+                var registered = await FindVmAsync(binding.VmId).ConfigureAwait(false);
+                if (!registered.Success) return ApiResponse.FromFailure(registered);
+                return registered.HasData ? OwnershipMismatch(lab.LabId) : ApiResponse.Ok();
+            }
+            if (!Path.IsPathFullyQualified(home.Data!) ||
+                !string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(home.Data!)), expectedHome, StringComparison.Ordinal) ||
+                ResearchPathProbe.Inspect(ResearchPathProbe.Instance, expectedHome) is not FileAttributes attrs ||
+                (attrs & FileAttributes.Directory) == 0)
+                return OwnershipMismatch(lab.LabId);
+            return ApiResponse.Ok();
         }
-        cancellationToken.ThrowIfCancellationRequested();
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            return ApiResponse.Fail("lab.resource.accessDenied: could not safely establish lab resource ownership.",
+                kind: ApiErrorKind.AccessDenied, exception: ex);
+        }
+    }
 
-        var turnOff = await VmPowerService.ExecuteControlActionAsync(identity.Data, VmPowerAction.TurnOff).ConfigureAwait(false);
-        // TurnOff on an already-off VM is still success; only a genuine failure blocks the delete.
-        if (!turnOff.Success && turnOff.ErrorKind is not (ApiErrorKind.None or ApiErrorKind.InvalidState))
-            return ApiResponse.Fail(turnOff.Error ?? "lab.backend.destroyVm.turnOffFailed", kind: turnOff.ErrorKind);
+    private static ApiResponse OwnershipMismatch(string labId) =>
+        ApiResponse.Fail($"lab.resource.identityMismatch: VM or disk does not belong to lab '{labId}'.",
+            kind: ApiErrorKind.NotFound);
+
+    private static Task<ApiResponse<string>> ReadVmHomeAsync(Guid vmId) =>
+        WmiApi.QueryFirstAsync(
+            $"SELECT ConfigurationDataRoot FROM Msvm_VirtualSystemSettingData WHERE {VmIdentity.SettingsPredicate(vmId)}",
+            row => row["ConfigurationDataRoot"]?.ToString() ?? string.Empty);
+
+    /// <inheritdoc />
+    public Task<ApiResponse> StartVmAsync(Guid vmId, CancellationToken cancellationToken = default)
+        => ExecutePowerAsync(vmId, VmPowerAction.Start, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<ApiResponse> StopVmAsync(Guid vmId, CancellationToken cancellationToken = default)
+        => ExecutePowerAsync(vmId, VmPowerAction.Stop, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<ApiResponse> DestroyVmAsync(Guid vmId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var registered = await FindVmAsync(vmId).ConfigureAwait(false);
+        if (!registered.Success) return ApiResponse.FromFailure(registered);
+        if (!registered.HasData) return ApiResponse.Ok();
 
         cancellationToken.ThrowIfCancellationRequested();
-        var delete = await VmDeleteService.DeleteVmAsync(vmName, identity.Data).ConfigureAwait(false);
+        // ResearchLabService owns filesystem cleanup after unregistering this VM.
+        var delete = await VmDeleteService.DestroyVmAsync(vmId.ToString("D"), vmId).ConfigureAwait(false);
         if (delete.RegistrationState == VmRegistrationState.Unregistered) return ApiResponse.Ok();
         return ApiResponse.Fail(delete.Error ?? "lab.backend.destroyVm.deleteFailed", kind: ApiErrorKind.OperationFailed);
     }
+
+    private static Task<ApiResponse<string>> FindVmAsync(Guid vmId) =>
+        WmiApi.QueryFirstAsync(
+            $"SELECT Name FROM Msvm_ComputerSystem WHERE {VmIdentity.ComputerSystemPredicate(vmId)}",
+            row => row["Name"]?.ToString() ?? string.Empty);
 
     /// <inheritdoc />
     public Task<ApiResponse> DeleteDiskAsync(string diskPath, CancellationToken cancellationToken = default)
@@ -110,13 +189,10 @@ public sealed class DefaultLabHyperVBackend : ILabHyperVBackend
         catch (Exception ex) { return Task.FromResult(ApiResponse.Fail(ex.Message, exception: ex, kind: ApiErrorKind.OperationFailed)); }
     }
 
-    private static async Task<ApiResponse> ExecutePowerAsync(string vmName, VmPowerAction action, CancellationToken cancellationToken)
+    private static Task<ApiResponse> ExecutePowerAsync(Guid vmId, VmPowerAction action, CancellationToken cancellationToken)
     {
-        var identity = await VmIdentity.ResolveAsync(vmName).ConfigureAwait(false);
-        if (!identity.Success)
-            return ApiResponse.Fail(identity.Error ?? $"lab.backend.power.{action}.resolveFailed", kind: identity.ErrorKind);
         cancellationToken.ThrowIfCancellationRequested();
-        return await VmPowerService.ExecuteControlActionAsync(identity.Data, action).ConfigureAwait(false);
+        return VmPowerService.ExecuteControlActionAsync(vmId, action);
     }
 
     /// <inheritdoc />
@@ -127,15 +203,12 @@ public sealed class DefaultLabHyperVBackend : ILabHyperVBackend
     /// the lab is a controlled domain and lab-owned checkpoints are reported as the
     /// VM's default kind.
     /// </remarks>
-    public async Task<ApiResponse<System.Guid>> CreateCheckpointAsync(string vmName, string checkpointName,
+    public async Task<ApiResponse<System.Guid>> CreateCheckpointAsync(Guid vmId, string checkpointName,
         LabCheckpointKind kind, CancellationToken cancellationToken = default)
     {
-        var identity = await VmIdentity.ResolveAsync(vmName).ConfigureAwait(false);
-        if (!identity.Success)
-            return ApiResponse<System.Guid>.Fail(identity.Error ?? "lab.backend.checkpoint.create.resolveFailed", kind: identity.ErrorKind);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var before = await VmCheckpointService.GetCheckpointNodesAsync(identity.Data).ConfigureAwait(false);
+        var before = await VmCheckpointService.GetCheckpointNodesAsync(vmId).ConfigureAwait(false);
         if (!before.Success)
             return ApiResponse<System.Guid>.Fail(before.Error ?? "lab.backend.checkpoint.create.listBeforeFailed", kind: before.ErrorKind);
         HashSet<string> beforeIds = before.Data!
@@ -143,11 +216,11 @@ public sealed class DefaultLabHyperVBackend : ILabHyperVBackend
             .Select(n => n.Id).ToHashSet(System.StringComparer.Ordinal);
 
         cancellationToken.ThrowIfCancellationRequested();
-        var created = await VmCheckpointService.CreateSnapshotAsync(identity.Data).ConfigureAwait(false);
+        var created = await VmCheckpointService.CreateSnapshotAsync(vmId).ConfigureAwait(false);
         if (!created.Success)
             return ApiResponse<System.Guid>.Fail(created.Error ?? "lab.backend.checkpoint.create.failed", kind: created.ErrorKind);
 
-        var after = await VmCheckpointService.GetCheckpointNodesAsync(identity.Data).ConfigureAwait(false);
+        var after = await VmCheckpointService.GetCheckpointNodesAsync(vmId).ConfigureAwait(false);
         if (!after.Success)
             return ApiResponse<System.Guid>.Fail(after.Error ?? "lab.backend.checkpoint.create.listAfterFailed", kind: after.ErrorKind);
         var fresh = after.Data!
@@ -160,7 +233,7 @@ public sealed class DefaultLabHyperVBackend : ILabHyperVBackend
         CheckpointNode newNode = fresh[0];
 
         cancellationToken.ThrowIfCancellationRequested();
-        var renamed = await VmCheckpointService.RenameSnapshotAsync(identity.Data, newNode, checkpointName).ConfigureAwait(false);
+        var renamed = await VmCheckpointService.RenameSnapshotAsync(vmId, newNode, checkpointName).ConfigureAwait(false);
         // Rename failure is non-fatal to the checkpoint — the snapshot exists with its auto-generated name.
         // Surface as a warning in the error field but keep returning the id so the caller can clean up.
         if (!renamed.Success)
@@ -181,16 +254,12 @@ public sealed class DefaultLabHyperVBackend : ILabHyperVBackend
     /// is the consumer, and lab-owned checkpoints are the only ones a researcher
     /// interacts with through this surface.
     /// </remarks>
-    public async Task<ApiResponse<IReadOnlyList<BackendCheckpoint>>> ListCheckpointsAsync(string vmName,
+    public async Task<ApiResponse<IReadOnlyList<BackendCheckpoint>>> ListCheckpointsAsync(Guid vmId,
         CancellationToken cancellationToken = default)
     {
-        var identity = await VmIdentity.ResolveAsync(vmName).ConfigureAwait(false);
-        if (!identity.Success)
-            return ApiResponse<IReadOnlyList<BackendCheckpoint>>.Fail(
-                identity.Error ?? "lab.backend.checkpoint.list.resolveFailed", kind: identity.ErrorKind);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var nodes = await VmCheckpointService.GetCheckpointNodesAsync(identity.Data).ConfigureAwait(false);
+        var nodes = await VmCheckpointService.GetCheckpointNodesAsync(vmId).ConfigureAwait(false);
         if (!nodes.Success)
             return ApiResponse<IReadOnlyList<BackendCheckpoint>>.Fail(
                 nodes.Error ?? "lab.backend.checkpoint.list.failed", kind: nodes.ErrorKind);
@@ -213,23 +282,19 @@ public sealed class DefaultLabHyperVBackend : ILabHyperVBackend
     }
 
     /// <inheritdoc />
-    public async Task<ApiResponse> RestoreCheckpointAsync(string vmName, System.Guid checkpointId, CancellationToken cancellationToken = default)
+    public async Task<ApiResponse> RestoreCheckpointAsync(Guid vmId, Guid checkpointId, CancellationToken cancellationToken = default)
     {
-        var node = await ResolveCheckpointAsync(vmName, checkpointId).ConfigureAwait(false);
+        var node = await ResolveCheckpointAsync(vmId, checkpointId).ConfigureAwait(false);
         if (!node.Success) return ApiResponse.Fail(node.Error ?? "lab.backend.checkpoint.restore.resolveFailed", kind: node.ErrorKind);
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (!System.Guid.TryParse(node.Data!.VmId, out var vmId))
-            return ApiResponse.Fail(
-                $"lab.backend.checkpoint.restore.vmIdParseFailed: '{node.Data.VmId}' is not a GUID.",
-                kind: ApiErrorKind.OperationFailed);
-        return await VmCheckpointService.ApplySnapshotAsync(node.Data, vmId).ConfigureAwait(false);
+        return await VmCheckpointService.ApplySnapshotAsync(node.Data!, vmId).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
-    public async Task<ApiResponse> DeleteCheckpointAsync(string vmName, System.Guid checkpointId, CancellationToken cancellationToken = default)
+    public async Task<ApiResponse> DeleteCheckpointAsync(Guid vmId, Guid checkpointId, CancellationToken cancellationToken = default)
     {
-        var node = await ResolveCheckpointAsync(vmName, checkpointId).ConfigureAwait(false);
+        var node = await ResolveCheckpointAsync(vmId, checkpointId).ConfigureAwait(false);
         if (!node.Success)
         {
             // Idempotent: a checkpoint that no longer exists is already deleted.
@@ -238,30 +303,22 @@ public sealed class DefaultLabHyperVBackend : ILabHyperVBackend
         }
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (!System.Guid.TryParse(node.Data!.VmId, out var vmId))
-            return ApiResponse.Fail(
-                $"lab.backend.checkpoint.delete.vmIdParseFailed: '{node.Data.VmId}' is not a GUID.",
-                kind: ApiErrorKind.OperationFailed);
-        return await VmCheckpointService.DeleteSnapshotAsync(vmId, node.Data).ConfigureAwait(false);
+        return await VmCheckpointService.DeleteSnapshotAsync(vmId, node.Data!).ConfigureAwait(false);
     }
 
-    private static async Task<ApiResponse<CheckpointNode>> ResolveCheckpointAsync(string vmName, System.Guid checkpointId)
+    private static async Task<ApiResponse<CheckpointNode>> ResolveCheckpointAsync(Guid vmId, Guid checkpointId)
     {
-        var identity = await VmIdentity.ResolveAsync(vmName).ConfigureAwait(false);
-        if (!identity.Success)
-            return ApiResponse<CheckpointNode>.Fail(identity.Error ?? "lab.backend.checkpoint.resolve.vmFailed", kind: identity.ErrorKind);
-
-        var nodes = await VmCheckpointService.GetCheckpointNodesAsync(identity.Data).ConfigureAwait(false);
+        var nodes = await VmCheckpointService.GetCheckpointNodesAsync(vmId).ConfigureAwait(false);
         if (!nodes.Success)
             return ApiResponse<CheckpointNode>.Fail(nodes.Error ?? "lab.backend.checkpoint.resolve.listFailed", kind: nodes.ErrorKind);
 
         string wantId = checkpointId.ToString("D");
         CheckpointNode? match = nodes.Data!.FirstOrDefault(n =>
-            n.NodeType == CheckpointNodeType.Snapshot &&
+            n.NodeType == CheckpointNodeType.Snapshot && Guid.TryParse(n.VmId, out Guid owner) && owner == vmId &&
             string.Equals(n.Id, wantId, System.StringComparison.OrdinalIgnoreCase));
         if (match is null)
             return ApiResponse<CheckpointNode>.Fail(
-                $"lab.backend.checkpoint.notFound: VM '{vmName}' has no checkpoint '{wantId}'.",
+                $"lab.backend.checkpoint.notFound: VM '{vmId:D}' has no checkpoint '{wantId}'.",
                 kind: ApiErrorKind.NotFound);
         return ApiResponse<CheckpointNode>.Ok(match);
     }
