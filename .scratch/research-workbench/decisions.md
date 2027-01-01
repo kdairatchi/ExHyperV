@@ -182,3 +182,169 @@ under `Mcp/`.
 **Consequences.** Research tools appear in the same discovery, authorization,
 and contract-verification pipeline as `vm_*`, `guest_*`, and `os_*` tools.
 No new registration code.
+
+## Run and lab manifest staging
+
+Run and lab updates write an exclusive staging file named
+`.<manifest name>.<unique ID>.writing` next to the final manifest. The writer
+flushes and closes the staging file before replacing the final file. It
+removes its staging file after ordinary failure or cancellation. Cleanup
+is best effort when the filesystem denies removal. Process termination
+can leave an orphaned staging file. Readers open the final manifest with
+delete sharing so the file handle permits replacement where the filesystem
+supports it.
+The staging suffix is shared with evidence publication. A retry can
+clean up an orphaned staging file instead of including it in the evidence
+checksum inventory. Active local operations on a run share its transaction
+with evidence finalization.
+
+## R-06 — Per-operation effective-settings snapshot (2026-12-31)
+
+**Status:** accepted · **Scope:** `ProfileResolver` only in this slice.
+
+**Context.** `ResearchSettings.Default` was registered as a DI singleton
+and injected into every consumer at construction. Overlay writes made
+via `IResearchSettingsService` persisted to disk but were invisible to
+long-lived consumers for process lifetime.
+
+**Decision.** Consumers that enforce policy sensitive to overlay drift
+depend on an **internal** `IResearchSettingsAccessor` instead of a
+frozen `ResearchSettings`. Each policy-enforcing operation calls
+`GetCurrentAsync()` **once** at its start and uses the returned snapshot
+for the remainder of that operation, so (a) a mid-operation overlay
+write cannot retroactively change a decision already in flight and
+(b) the next operation observes the overlay write without a process
+restart. The `IResearchSettingsAccessor` interface is `internal` to
+avoid widening Core's public contract; `InternalsVisibleTo` already
+covers every in-process caller.
+
+**First consumer to migrate.** `ProfileResolver`:
+- New internal constructor `ProfileResolver(IResearchProfileStore, IResearchSettingsAccessor)`.
+- `ResolveAsync` reads one snapshot at operation start and threads it
+  through `ComposeAsync`, profile validation and
+  `ProfileSettingsApplier.ApplyTightenOnly`.
+- Existing public constructors (frozen settings) are retained;
+  callers that do not need overlay drift observation stay on them and
+  document "policy drift is immaterial for this path".
+
+**Consumers NOT migrated in this slice.** `ResearchLabService`,
+`ResearchRunService`, `ResearchEvidenceService`,
+`ResearchCompletionStore`, `HashMetadataAdapter`. These keep their
+constructor-time snapshot: their current policy decisions (e.g.
+`MaxCheckpointsPerLab` cap, transaction timeout, retention) have no
+overlay setter exposed by the MCP toolset today (R-06 negative
+control), so drift is unobservable from the production surface. A
+follow-up slice can migrate any of them once a corresponding setter
+lands.
+
+**Pinned invariants.** `SafetyPolicy.IsInvariant` remains the single
+authoritative check; the accessor-backed path does not create a
+second decision point. `SetSafetyOverrideAsync` still rejects
+invariant codes at the service boundary before any overlay file
+lands on disk.
+
+**Regression tests.** Five tests in
+`src/ExHyperV.Core.Tests/Regression/Core/Research/ResearchSettingsWiringTests.cs`
+pin the five acceptance criteria from
+`.scratch/research-workbench/remediation/R-06-effective-settings-wiring.md`.
+All five green. No public Core surface added; internal types visible
+through `InternalsVisibleTo`.
+
+**2026-12-31 (third) — inventory follow-up slice.** A second pass
+through every production settings consumer (see
+`codex-next-session-handoff.md` for the full table) established
+that `ProfileResolver` is the ONLY consumer today that reads a
+field mutable via the exposed setter surface
+(`SetSafetyOverrideAsync`, `SetAllowedValuesAsync`). Every other
+consumer (`ResearchLabService`, `ResearchRunService`,
+`ResearchEvidenceService`, `ResearchCompletionStore`,
+`HashMetadataAdapter`) reads only `Paths.*` or `Limits.*` — neither
+has an MCP setter today, so migrating them would change zero
+observable behaviour while widening the regression surface. Three
+additional tests landed to close the acceptance gap without
+migrating NOT-ELIGIBLE consumers:
+
+- `ResolveAsync_SurfacesAccessorFailure_WithoutCrashingOrFallingBackToDefaults`
+  pins "invalid or unreadable settings handling" (malformed overlay
+  yields Fail at the consumer, never a silent Default fallback).
+- `ProductionDi_WiresProfileResolverThroughAccessor_NotFrozenSettings`
+  asserts the real `ServiceCollection` composition (mirroring
+  `Program.cs`) produces a resolver that observes overlay writes.
+- `Inventory_OnlyProfileResolverReadsOverlayControllableFields_FromProductionCode`
+  is the inventory pin: any new Core file outside
+  `Research/Profiles`, `Research/Settings`, `Research/Abstractions`
+  that reads `Safety.GetSeverity` or `Enums` makes this test red,
+  which is the trigger for the next migration slice.
+
+All eight tests green. No new public Core surface. Contract
+fingerprint untouched.
+
+## R-06 fourth slice — enforcement wiring (2026-12-31)
+
+**Status:** REVIEW · **Scope:** four enforcement paths; path-only
+consumers untouched.
+
+**Context.** The third-slice inventory concluded no other consumer
+was eligible. That read conflated "no MCP setter today" with "no
+enforcement". User directive 2026-12-31 (fourth) corrected this:
+enforcement must still flow from effective settings regardless of
+setter exposure, and four enforcement paths were called out by
+name.
+
+**Decision.** Migrate the four named enforcement paths to the
+accessor-backed snapshot pattern already used by `ProfileResolver`;
+leave path-only consumers frozen (no evidence yet of a supported
+mutable-path mechanism):
+
+1. **`ResearchLabService.CreateCheckpointAsync`** — per-operation
+   snapshot read at the top of the method; cap check uses
+   `operationSettings.Limits.MaxCheckpointsPerLab`, before any
+   backend call.
+2. **`HashMetadataAdapter.RunAsync`** — per-operation snapshot
+   read at the top of the method; size check uses
+   `operationSettings.Limits.MaxAdapterInputBytes`, before the
+   hash stream opens.
+3. **`ResearchProfileTools.Get`** — re-validate the fetched
+   profile against `IResearchSettingsService.LoadAsync`'s
+   current snapshot (the public seam the internal accessor
+   wraps); overlay promotions reach direct profile-get without
+   a restart.
+4. **`ResearchSettingsLoader`** — catch `IOException` and
+   `UnauthorizedAccessException` in all three overlay readers
+   and return Fail with a settings-layer dotted code; never
+   silently fall back to defaults.
+
+**Consumers NOT migrated.** Any consumer whose policy is expressed
+only through `Paths.*` stays frozen. The inventory test
+(`Inventory_OnlyProfileResolverReadsOverlayControllableFields_FromProductionCode`)
+is now narrower — it still fires when a *non-migrated* consumer
+starts reading overlay-controllable fields without migrating.
+Updated expectation: `ResearchLabService`, `HashMetadataAdapter`,
+`ResearchProfileTools` now also take accessor-backed ctors.
+
+**Cancellation preserved.** `OperationCanceledException` is NOT
+caught by the loader's new handlers — cancellation continues to
+propagate as OCE, never converted to an ApiResponse.Fail. The
+R-06 test `CancelledToken_PropagatesCancellation_NoSilentFallback_Checkpoint`
+pins this.
+
+**Tightening-only preserved.** `ProfileSettingsApplier.ApplyTightenOnly`
+still refuses a profile proposing a looser limit
+(`maxAdapterInputBytes = 16` over a global `= 4` → Fail with
+`profile.settings.limits.maxAdapterInputBytes.loosenRefused`).
+The fourth slice adds no new path that could loosen enforcement.
+
+**Public Core surface.** Unchanged. The new
+`HashMetadataAdapter(IResearchSettingsAccessor)` and
+`ResearchLabService(_, _, IResearchSettingsAccessor)` constructors
+are `internal`; `IResearchSettingsAccessor` remains `internal`.
+The only signature widening is
+`ResearchProfileTools(IResearchProfileStore, ProfileResolver, IResearchSettingsService)`
+in `ExHyperV.Mcp` — not Core.
+
+**Regression tests.** 11 tests in
+`src/ExHyperV.Core.Tests/Regression/Core/Research/ResearchSettingsEnforcementTests.cs`
+pin the four corrections plus the T1-T8 acceptance set. All 11
+green. Full Core suite 2,071 / 2,041 / 0 / 30. MCP 261 / 250 /
+11 / 0 (same pre-existing 11). Generator `--check` unchanged
+(only `AllowsConfirmation`).
