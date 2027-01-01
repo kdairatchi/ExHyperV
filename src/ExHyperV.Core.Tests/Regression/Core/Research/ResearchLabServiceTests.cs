@@ -878,7 +878,7 @@ public sealed class ResearchLabServiceTests
 
         Assert.IsFalse(blocked.Success);
         Assert.AreEqual(ApiErrorKind.InvalidState, blocked.ErrorKind);
-        StringAssert.Contains(blocked.Error!, "lab.checkpoint.limitReached");
+        StringAssert.Contains(blocked.Error!, "lab.checkpoint.capReached");
     }
 
     [TestMethod]

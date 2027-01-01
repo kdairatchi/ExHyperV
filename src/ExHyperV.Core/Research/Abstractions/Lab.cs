@@ -22,7 +22,17 @@ namespace ExHyperV.Research;
 /// <param name="DisplayName">Optional free-form label; not used for routing.</param>
 /// <param name="ProfileId">Profile the lab was planned from.</param>
 /// <param name="ResolvedProfileSha256">Canonical hash of the resolved profile.</param>
-/// <param name="BaseImagePath">Researcher-supplied parent VHDX; read-only.</param>
+/// <param name="BaseImagePath">
+/// Researcher-supplied parent VHDX, persisted in its <c>Path.GetFullPath</c>
+/// canonical form. Plan canonicalises once and every downstream step
+/// (Create's approved-root revalidation, preflight read, header+size
+/// hashing, backend provisioning) consumes this exact persisted value.
+/// A manifest whose <c>BaseImagePath</c> is not byte-identical to its
+/// own <c>Path.GetFullPath</c> is rejected at Create with
+/// <c>lab.baseImagePath.notCanonical</c>, which the researcher recovers
+/// by re-planning. See <see cref="BaseImageBoundHash"/> for the bounded
+/// identity binding and its explicit limitations.
+/// </param>
 /// <param name="DifferencingDiskPath">Per-lab child VHDX; writes land here.</param>
 /// <param name="VmName">Hyper-V VM name assigned at plan time.</param>
 /// <param name="Vcpu">vCPU count captured from the resolved profile at plan time.</param>
@@ -78,10 +88,23 @@ public sealed record Lab(
     /// <c>64 KiB</c> + the file size as 8-byte little-endian bytes,
     /// captured at <see cref="IResearchLabService.PlanAsync"/> and
     /// re-verified at <see cref="IResearchLabService.CreateAsync"/>.
-    /// A mid-flight swap of the parent VHDX fails closed at create.
-    /// Not required when a historical manifest omits it (init-only
-    /// with null default for backward compatibility).
+    /// A manifest without this value is refused at Create with
+    /// <c>lab.baseImage.boundHash.required</c>; recovery is re-plan.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The value is a <em>bounded</em> header+size fingerprint, NOT a
+    /// full-file hash and NOT a race-proof integrity guarantee. It
+    /// catches whole-parent-swap between Plan and Create at O(KB) cost;
+    /// it does not protect against in-place edits past the first 64 KiB
+    /// that preserve the file's size, nor against a concurrent writer
+    /// that alters bytes after the Create-time hash measurement but
+    /// before the backend opens the parent. The init-only setter with
+    /// a nullable type is a serialisation affordance for backward
+    /// compatibility of the <em>wire format</em>; it does NOT sanction
+    /// a null persisted value (see the refusal above).
+    /// </para>
+    /// </remarks>
     public string? BaseImageBoundHash { get; init; }
 }
 

@@ -183,6 +183,168 @@ public sealed class ResearchBaseImageBindingTests
         Assert.IsNotNull(result.Data!.BaseImageBoundHash);
     }
 
+    /// <summary>
+    /// ORACLE R-05 P0: an ordinary file beneath a symlinked ancestor must
+    /// be refused. The previous leaf-only check would pass it because
+    /// the file itself is not a reparse point, even though its resolved
+    /// parent escapes the configured root.
+    /// </summary>
+    [TestMethod]
+    public async Task Plan_RejectsBaseImageUnderLinkedAncestorDirectory()
+    {
+        // Create an external directory with a .vhdx file in it, then a
+        // symlinked directory inside BaseImages that points to the
+        // external dir. The leaf (.vhdx) is an ordinary file; the
+        // ancestor is the reparse point.
+        string externalDir = Path.Combine(root, "external-images");
+        Directory.CreateDirectory(externalDir);
+        string leafImage = Path.Combine(externalDir, "escaped.vhdx");
+        File.WriteAllText(leafImage, "external vhdx bytes behind a linked ancestor");
+
+        string linkedDir = Path.Combine(baseImagesRoot, "linked-ancestor");
+        try
+        {
+            Directory.CreateSymbolicLink(linkedDir, externalDir);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            Assert.Inconclusive("Developer symlink mode required to exercise this test.");
+            return;
+        }
+
+        string candidate = Path.Combine(linkedDir, "escaped.vhdx");
+        StubBackend backend = new();
+        ResearchLabService service = CreateService(backend);
+
+        ApiResponse<Lab> result = await service.PlanAsync(BuildResolved(), baseImagePath: candidate);
+
+        Assert.IsFalse(result.Success,
+            "A base image whose resolved path traverses a symlinked ancestor inside BaseImages must be refused — the leaf's attributes alone are insufficient.");
+        StringAssert.Contains(result.Error!, "lab.baseImagePath.reparsePoint");
+        Assert.AreEqual(ApiErrorKind.InvalidArgument, result.ErrorKind);
+    }
+
+    /// <summary>
+    /// ORACLE R-05 P0: a lab manifest that lacks a pinned base-image
+    /// bound hash (legacy / externally-written) must be refused at
+    /// Create with zero backend calls. The previous code silently
+    /// bypassed the identity check, letting an unbound plan reach
+    /// provisioning.
+    /// </summary>
+    [TestMethod]
+    public async Task Create_RefusesUnboundPlan_WithZeroBackendCalls()
+    {
+        StubBackend backend = new();
+        ResearchLabService service = CreateService(backend);
+        Lab planned = (await service.PlanAsync(BuildResolved(), baseImagePath: baseImagePath)).Data!;
+
+        // Strip the bound hash and rewrite the manifest directly — this
+        // simulates a pre-R-05 manifest or an external write. The public
+        // surface has no way to produce an unbound plan, so we poke the
+        // manifest on disk.
+        string manifestPath = ResearchIdentity.ResolveLab(settings, planned.LabId).Data!.OwnedFolder;
+        manifestPath = Path.Combine(manifestPath, ResearchLabService.ManifestFileName);
+        string json = File.ReadAllText(manifestPath);
+        System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(json);
+        System.Text.Json.Nodes.JsonObject node = (System.Text.Json.Nodes.JsonObject)System.Text.Json.Nodes.JsonNode.Parse(json)!;
+        node.Remove("baseImageBoundHash");
+        File.WriteAllText(manifestPath, node.ToJsonString());
+
+        ApiResponse<Lab> result = await service.CreateAsync(planned.LabId);
+
+        Assert.IsFalse(result.Success,
+            "An unbound plan (no BaseImageBoundHash) must fail closed at Create — not silently proceed without the identity check.");
+        StringAssert.Contains(result.Error!, "lab.baseImage.boundHash.required");
+        Assert.AreEqual(ApiErrorKind.InvalidState, result.ErrorKind);
+        Assert.AreEqual(0, backend.DisksCreated.Count,
+            "No differencing disk may be created when the plan lacks a bound hash.");
+    }
+
+    /// <summary>
+    /// ORACLE R-05 P0: the approved-root check must re-run at Create
+    /// time so a base image that moved outside the approved roots
+    /// between plan and create is refused before any backend call.
+    /// The reject must come BEFORE the preflight reads the file, so
+    /// the failure mode is "outsideApprovedRoot", not a preflight
+    /// readability probe that leaks bytes from the retargeted file.
+    /// </summary>
+    [TestMethod]
+    public async Task Create_RechecksApprovedRootAndRefuses_WhenBaseImageNoLongerUnderApprovedRoot()
+    {
+        StubBackend backend = new();
+        ResearchLabService service = CreateService(backend);
+        Lab planned = (await service.PlanAsync(BuildResolved(), baseImagePath: baseImagePath)).Data!;
+
+        // Move the base image out of BaseImages and update the manifest
+        // to point at the relocated file. This simulates the approved-
+        // root contract being violated between plan and create.
+        string strayDir = Path.Combine(root, "relocated");
+        Directory.CreateDirectory(strayDir);
+        string strayPath = Path.Combine(strayDir, "win11-triage.vhdx");
+        File.Move(baseImagePath, strayPath);
+
+        string manifestPath = ResearchIdentity.ResolveLab(settings, planned.LabId).Data!.OwnedFolder;
+        manifestPath = Path.Combine(manifestPath, ResearchLabService.ManifestFileName);
+        string json = File.ReadAllText(manifestPath);
+        System.Text.Json.Nodes.JsonObject node = (System.Text.Json.Nodes.JsonObject)System.Text.Json.Nodes.JsonNode.Parse(json)!;
+        node["baseImagePath"] = strayPath;
+        File.WriteAllText(manifestPath, node.ToJsonString());
+
+        ApiResponse<Lab> result = await service.CreateAsync(planned.LabId);
+
+        Assert.IsFalse(result.Success,
+            "A base image that no longer sits under any approved root must be refused at Create.");
+        StringAssert.Contains(result.Error!, "lab.baseImagePath.outsideApprovedRoot");
+        Assert.AreEqual(ApiErrorKind.InvalidArgument, result.ErrorKind);
+        Assert.AreEqual(0, backend.DisksCreated.Count,
+            "No disk may be created when approved-root revalidation refuses the retargeted base image.");
+    }
+
+    /// <summary>
+    /// ORACLE R-05 closure: a lab manifest that persists a noncanonical
+    /// base image path (dot segments, traversal, or any form that is not
+    /// byte-identical to <c>Path.GetFullPath</c> of itself) must be
+    /// refused at Create. Plan always writes the canonical form, so a
+    /// noncanonical persisted value indicates a tampered or externally-
+    /// written manifest. The check runs BEFORE preflight reads the file,
+    /// before hashing, and before provisioning — the same canonical
+    /// value that passed the bounds check is the one used downstream.
+    /// </summary>
+    [TestMethod]
+    public async Task Create_RefusesNoncanonicalPersistedBaseImagePath()
+    {
+        StubBackend backend = new();
+        ResearchLabService service = CreateService(backend);
+        Lab planned = (await service.PlanAsync(BuildResolved(), baseImagePath: baseImagePath)).Data!;
+
+        // Rewrite the manifest's baseImagePath to a noncanonical form
+        // that normalises to the same file but is not byte-identical to
+        // its own Path.GetFullPath. The only way to produce this is to
+        // bypass the Plan API, which is what a tampered manifest does.
+        string manifestPath = ResearchIdentity.ResolveLab(settings, planned.LabId).Data!.OwnedFolder;
+        manifestPath = Path.Combine(manifestPath, ResearchLabService.ManifestFileName);
+        string json = File.ReadAllText(manifestPath);
+        System.Text.Json.Nodes.JsonObject node = (System.Text.Json.Nodes.JsonObject)System.Text.Json.Nodes.JsonNode.Parse(json)!;
+        string leaf = Path.GetFileName(baseImagePath);
+        string baseDir = Path.GetDirectoryName(baseImagePath)!;
+        string parentOfBase = Path.GetDirectoryName(baseDir)!;
+        string leafOfBase = Path.GetFileName(baseDir);
+        string noncanonical = Path.Combine(parentOfBase, leafOfBase, "..", leafOfBase, leaf);
+        Assert.AreNotEqual(noncanonical, Path.GetFullPath(noncanonical),
+            "Fixture precondition: noncanonical must differ from its canonical form.");
+        node["baseImagePath"] = noncanonical;
+        File.WriteAllText(manifestPath, node.ToJsonString());
+
+        ApiResponse<Lab> result = await service.CreateAsync(planned.LabId);
+
+        Assert.IsFalse(result.Success,
+            "A noncanonical persisted base image path must be refused — Plan only ever writes canonical.");
+        StringAssert.Contains(result.Error!, "lab.baseImagePath.notCanonical");
+        Assert.AreEqual(ApiErrorKind.InvalidArgument, result.ErrorKind);
+        Assert.AreEqual(0, backend.DisksCreated.Count,
+            "No disk may be created when the persisted path is not in canonical form.");
+    }
+
     private ResearchLabService CreateService(StubBackend backend) =>
         new(settings, backend, ResearchPathProbe.Instance,
             new LabPreflightGate(new FixedClock(), (request, _) => Task.FromResult<LabHostFacts?>(PassingFacts(request))));

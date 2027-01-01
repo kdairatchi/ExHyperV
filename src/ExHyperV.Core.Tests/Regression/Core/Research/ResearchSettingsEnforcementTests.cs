@@ -67,7 +67,7 @@ public sealed class ResearchSettingsEnforcementTests
     /// <summary>
     /// T1. Baseline: when the effective <c>MaxCheckpointsPerLab</c> is 1
     /// (via an accessor-read snapshot), a second checkpoint request fails
-    /// with <c>lab.checkpoint.limitReached</c> and the backend's
+    /// with <c>lab.checkpoint.capReached</c> and the backend's
     /// CreateCheckpointAsync is invoked exactly once — the first call.
     /// </summary>
     [TestMethod]
@@ -92,7 +92,7 @@ public sealed class ResearchSettingsEnforcementTests
         Assert.IsFalse(second.Success,
             "With cap=1 the second create must be refused before the backend sees it.");
         Assert.AreEqual(ApiErrorKind.InvalidState, second.ErrorKind);
-        StringAssert.Contains(second.Error!, "lab.checkpoint.limitReached");
+        StringAssert.Contains(second.Error!, "lab.checkpoint.capReached");
         Assert.AreEqual(1, backend.CheckpointsCreated.Count,
             "Exactly one backend CreateCheckpointAsync call — the second request must not reach the backend.");
     }
@@ -232,7 +232,7 @@ public sealed class ResearchSettingsEnforcementTests
         Assert.IsFalse(overCap.Success,
             "Overlay written to disk must reach the same service instance on the next CreateCheckpointAsync.");
         Assert.AreEqual(ApiErrorKind.InvalidState, overCap.ErrorKind);
-        StringAssert.Contains(overCap.Error!, "lab.checkpoint.limitReached");
+        StringAssert.Contains(overCap.Error!, "lab.checkpoint.capReached");
         Assert.AreEqual(2, backend.CheckpointsCreated.Count,
             "The refused-third create must NOT reach the backend.");
     }
@@ -465,7 +465,7 @@ public sealed class ResearchSettingsEnforcementTests
             "DI-resolved service must observe the overlay write through its accessor — " +
             "this test exercises the real consumer decision, not mere accessor registration.");
         Assert.AreEqual(ApiErrorKind.InvalidState, blocked.ErrorKind);
-        StringAssert.Contains(blocked.Error!, "lab.checkpoint.limitReached");
+        StringAssert.Contains(blocked.Error!, "lab.checkpoint.capReached");
         Assert.AreEqual(1, backend.CheckpointsCreated.Count,
             "The blocked second call must not reach the backend.");
     }

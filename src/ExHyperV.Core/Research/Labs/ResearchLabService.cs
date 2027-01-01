@@ -29,6 +29,56 @@ public sealed class ResearchLabService : IResearchLabService
     private readonly Func<Stream, Lab, CancellationToken, Task> serialize;
     private readonly TimeSpan mutationTimeout;
 
+    /// <summary>
+    /// R-09 ORACLE closure: process-local, operation-keyed reservation
+    /// ledger for checkpoint creates. Each entry is an in-flight or
+    /// ambiguous submission, keyed by the <see cref="PendingCheckpointReservation.OperationId"/>
+    /// the service mints before calling the backend. Each owned folder
+    /// (the R-09 lock key) has its own sub-dictionary so reservations do
+    /// not bleed across labs.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The ledger replaces the earlier count-based inference
+    /// (<c>int</c> per folder with opportunistic name/count release).
+    /// Under that inference a matching-named unrelated arrival could
+    /// misattribute itself to our submission and silently release the
+    /// reservation, which ORACLE flagged as the R-09 residual P0.
+    /// </para>
+    /// <para>
+    /// Lifecycle: add a reservation BEFORE submitting a checkpoint create;
+    /// remove it only when we have authoritative evidence for THAT
+    /// specific operation — the backend returned a concrete success
+    /// <see cref="Guid"/>, or a deterministic failure whose
+    /// <see cref="ApiResponse.ErrorKind"/> is NOT
+    /// <see cref="ApiErrorKind.OutcomeUnknown"/>. OutcomeUnknown,
+    /// backend throws, and reconcile-list failures preserve the
+    /// reservation — the safer choice when the outcome is ambiguous.
+    /// </para>
+    /// <para>
+    /// Restart semantics: reservations are process-local. A service
+    /// re-instantiation starts with an empty ledger and re-opens capacity
+    /// by construction. Durable reservation state would require a
+    /// file-backed ledger colocated with the lab manifest; the bounded
+    /// design decision here is that within a live service instance the
+    /// cap is conservatively closed, and operator-visible recovery is a
+    /// service restart.
+    /// </para>
+    /// </remarks>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, System.Collections.Concurrent.ConcurrentDictionary<Guid, PendingCheckpointReservation>> pendingCheckpointReservations =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Record of a single unresolved checkpoint-create submission. The
+    /// <see cref="OperationId"/> is a process-local Guid minted by the
+    /// service (not the Hyper-V checkpoint id, which OutcomeUnknown
+    /// cannot tell us). <see cref="Name"/> and <see cref="RequestedAtUtc"/>
+    /// are diagnostic only — they are NOT used to release the
+    /// reservation, because an unrelated arrival could otherwise steal
+    /// the attribution.
+    /// </summary>
+    private sealed record PendingCheckpointReservation(Guid OperationId, string Name, DateTime RequestedAtUtc);
+
     /// <summary>Create a service rooted at <see cref="ResearchSettings.Default"/>.</summary>
     public ResearchLabService(ILabHyperVBackend backend) : this(ResearchSettings.Default, backend) { }
 
@@ -209,8 +259,30 @@ public sealed class ResearchLabService : IResearchLabService
     /// workspace-root refusal, reparse-point refusal. Exists + readable
     /// is checked by <see cref="ComputeBaseImageBoundHashAsync"/>.
     /// </summary>
+    /// <remarks>
+    /// ORACLE R-05 closure: the first check is an idempotence test
+    /// against <see cref="Path.GetFullPath(string)"/>. Plan is the one
+    /// authoritative canonicalisation site; every other call (Create's
+    /// revalidation, preflight, hash, provisioning) consumes the value
+    /// persisted by Plan. A noncanonical persisted value only arises
+    /// from a tampered or externally-written manifest, and failing here
+    /// keeps the checked path and the acted-on path the same bytes.
+    /// </remarks>
     private ApiResponse<Lab> CheckBaseImageBounds(string canonicalPath)
     {
+        string normalised;
+        try { normalised = Path.GetFullPath(canonicalPath); }
+        catch (Exception ex) when (ex is ArgumentException or PathTooLongException or NotSupportedException)
+        {
+            return ApiResponse<Lab>.Fail(
+                $"lab.baseImagePath.invalid: base image path '{canonicalPath}' is not a valid filesystem path.",
+                kind: ApiErrorKind.InvalidArgument, exception: ex);
+        }
+        if (!string.Equals(normalised, canonicalPath, StringComparison.Ordinal))
+            return ApiResponse<Lab>.Fail(
+                $"lab.baseImagePath.notCanonical: persisted base image path '{canonicalPath}' is not in canonical form (expected '{normalised}'). Plan canonicalises once; a noncanonical persisted value indicates a tampered or externally-written manifest. Re-plan to bind the current base image.",
+                kind: ApiErrorKind.InvalidArgument);
+
         if (!string.Equals(Path.GetExtension(canonicalPath), ".vhdx", StringComparison.OrdinalIgnoreCase))
             return ApiResponse<Lab>.Fail(
                 $"lab.baseImagePath.unsupportedExtension: base image must have a .vhdx extension (got '{Path.GetExtension(canonicalPath)}').",
@@ -235,11 +307,23 @@ public sealed class ResearchLabService : IResearchLabService
                 $"lab.baseImagePath.outsideApprovedRoot: base image at '{canonicalPath}' must be a descendant of Paths.BaseImages ('{canonicalBaseImages}') or of Paths.ApprovedAlternativeBaseImages.",
                 kind: ApiErrorKind.InvalidArgument);
 
-        FileAttributes? attrs = pathProbe.ReadAttributes(canonicalPath);
-        if (attrs is not null && (attrs.Value & FileAttributes.ReparsePoint) != 0)
+        // R-05 ORACLE P0: walk every ancestor component (leaf included). A
+        // linked parent directory beneath BaseImages would otherwise let an
+        // ordinary file under it pass lexical containment but still resolve
+        // outside the configured root. EnsureNoReparseAncestors swallows
+        // non-existent ancestors — the read check below surfaces that as
+        // lab.baseImagePath.missing so failure modes stay distinguishable.
+        try
+        {
+            ReparsePointSafety.EnsureNoReparseAncestors(canonicalPath);
+        }
+        catch (IOException ex) when (ReparsePointSafety.IsReparseRejection(ex))
+        {
             return ApiResponse<Lab>.Fail(
-                $"lab.baseImagePath.reparsePoint: base image at '{canonicalPath}' is a reparse point (symlink/junction). Reparse-point files can escape the configured BaseImages root.",
-                kind: ApiErrorKind.InvalidArgument);
+                $"lab.baseImagePath.reparsePoint: base image at '{canonicalPath}' resolves through a reparse point (symlink/junction). Reparse-point ancestors can escape the configured BaseImages root. ({ex.Message})",
+                kind: ApiErrorKind.InvalidArgument,
+                exception: ex);
+        }
 
         return ApiResponse<Lab>.Ok(null!);
     }
@@ -336,6 +420,25 @@ public sealed class ResearchLabService : IResearchLabService
         ApiResponse<ResolvedResearchPath> createPath = ResearchIdentity.ResolveLab(settings, lab.LabId);
         if (!createPath.Success || createPath.Data is null)
             return ApiResponse<Lab>.Fail(createPath.Error!, kind: createPath.ErrorKind, exception: createPath.Exception);
+
+        // R-05 ORACLE P0: revalidate ancestor ownership and approved-root
+        // containment BEFORE preflight reads the base image. A configured
+        // root that changed between plan and create, or a symlink that
+        // was introduced after plan, must refuse here — the preflight
+        // readability check previously fired first and leaked a read
+        // into the target file on a bad path.
+        ApiResponse<Lab> createBounds = CheckBaseImageBounds(lab.BaseImagePath);
+        if (!createBounds.Success) return createBounds;
+
+        // R-05 ORACLE P0: legacy plans without a pinned bound hash must
+        // fail closed. New plans always carry it; the only plans that do
+        // not are pre-R-05 manifests or external writes. The correct
+        // recovery is re-plan, not proceed-with-no-identity-check.
+        if (string.IsNullOrEmpty(lab.BaseImageBoundHash))
+            return ApiResponse<Lab>.Fail(
+                $"lab.baseImage.boundHash.required: plan for lab '{labId}' has no pinned base-image header+size hash. Re-plan to bind the current base image.",
+                kind: ApiErrorKind.InvalidState);
+
         ApiResponse<LabHostFacts> admission = await preflight.AdmitAsync(
             lab, createPath.Data.OwnedFolder, cancellationToken).ConfigureAwait(false);
         if (!admission.Success || admission.Data is null) return ApiResponse<Lab>.FromFailure(admission);
@@ -355,19 +458,15 @@ public sealed class ResearchLabService : IResearchLabService
         // R-05: re-verify the plan-time pinned header+size SHA-256.
         // A mid-flight parent swap (file replaced between Plan and
         // Create) produces a different hash and is refused before any
-        // backend call. Old manifests written before R-05 will not
-        // carry a BoundHash; we do not retro-fail them — they go
-        // through the previous code path. New plans always carry it.
-        if (!string.IsNullOrEmpty(lab.BaseImageBoundHash))
-        {
-            ApiResponse<string> recomputed = await ComputeBaseImageBoundHashAsync(lab.BaseImagePath, cancellationToken).ConfigureAwait(false);
-            if (!recomputed.Success || recomputed.Data is null)
-                return ApiResponse<Lab>.Fail(recomputed.Error!, kind: recomputed.ErrorKind, exception: recomputed.Exception);
-            if (!string.Equals(recomputed.Data, lab.BaseImageBoundHash, StringComparison.OrdinalIgnoreCase))
-                return ApiResponse<Lab>.Fail(
-                    $"lab.baseImage.hashMismatch: base image at '{lab.BaseImagePath}' changed between plan and create (pinned header+size hash does not match). Re-plan to bind to the current image.",
-                    kind: ApiErrorKind.InvalidState);
-        }
+        // backend call. Unbound plans were already refused above — this
+        // branch is unconditional.
+        ApiResponse<string> recomputed = await ComputeBaseImageBoundHashAsync(lab.BaseImagePath, cancellationToken).ConfigureAwait(false);
+        if (!recomputed.Success || recomputed.Data is null)
+            return ApiResponse<Lab>.Fail(recomputed.Error!, kind: recomputed.ErrorKind, exception: recomputed.Exception);
+        if (!string.Equals(recomputed.Data, lab.BaseImageBoundHash, StringComparison.OrdinalIgnoreCase))
+            return ApiResponse<Lab>.Fail(
+                $"lab.baseImage.hashMismatch: base image at '{lab.BaseImagePath}' changed between plan and create (pinned header+size hash does not match). Re-plan to bind to the current image.",
+                kind: ApiErrorKind.InvalidState);
 
         Directory.CreateDirectory(createPath.Data.OwnedFolder);
 
@@ -749,11 +848,12 @@ public sealed class ResearchLabService : IResearchLabService
             return Task.FromResult(ApiResponse<LabCheckpoint>.Fail(
                 "lab.checkpoint.name.required: name must not be empty.",
                 kind: ApiErrorKind.InvalidArgument));
-        return WithLabLockAsync<LabCheckpoint>(labId, (resolved, ct) => CreateCheckpointAsyncLocked(labId, name, kind, ct), cancellationToken);
+        return WithLabLockAsync<LabCheckpoint>(labId,
+            (resolved, ct) => CreateCheckpointAsyncLocked(labId, resolved.OwnedFolder, name, kind, ct), cancellationToken);
     }
 
-    private async Task<ApiResponse<LabCheckpoint>> CreateCheckpointAsyncLocked(string labId, string name,
-        LabCheckpointKind kind, CancellationToken cancellationToken)
+    private async Task<ApiResponse<LabCheckpoint>> CreateCheckpointAsyncLocked(string labId, string reservationKey,
+        string name, LabCheckpointKind kind, CancellationToken cancellationToken)
     {
         ApiResponse<Lab> loaded = await GetAsync(labId, cancellationToken).ConfigureAwait(false);
         if (!loaded.Success || loaded.Data is null) return ApiResponse<LabCheckpoint>.Fail(loaded.Error!, kind: loaded.ErrorKind);
@@ -779,20 +879,75 @@ public sealed class ResearchLabService : IResearchLabService
         ApiResponse<IReadOnlyList<BackendCheckpoint>> existing = await backend.ListCheckpointsAsync(owned.Data, cancellationToken).ConfigureAwait(false);
         if (!existing.Success) return ApiResponse<LabCheckpoint>.Fail(
             $"lab.checkpoint.listFailed: {existing.Error}", kind: existing.ErrorKind);
+
+        // R-09 ORACLE closure: cap accounting is (live count) + (count of
+        // unresolved operation-specific reservations). The ledger is not
+        // adjusted based on name or count drift — see the field comment
+        // for why.
+        var reservationsForLab = pendingCheckpointReservations.GetOrAdd(
+            reservationKey,
+            _ => new System.Collections.Concurrent.ConcurrentDictionary<Guid, PendingCheckpointReservation>());
+        int pendingBefore = reservationsForLab.Count;
         int cap = operationSettings.Limits.MaxCheckpointsPerLab;
-        if (existing.Data!.Count >= cap)
+        int effectiveCount = existing.Data!.Count + pendingBefore;
+        if (effectiveCount >= cap)
+        {
+            string detail = pendingBefore > 0
+                ? $" (includes {pendingBefore} unresolved reservation{(pendingBefore == 1 ? "" : "s")} from a prior outcome-unknown create; capacity re-opens on service restart)"
+                : string.Empty;
             return ApiResponse<LabCheckpoint>.Fail(
-                $"lab.checkpoint.limitReached: lab '{labId}' holds {existing.Data!.Count}/{cap} checkpoints.",
+                $"lab.checkpoint.capReached: lab '{labId}' holds {effectiveCount}/{cap} checkpoints{detail}.",
                 kind: ApiErrorKind.InvalidState);
+        }
 
         if (existing.Data!.Any(c => string.Equals(c.Name, name, StringComparison.Ordinal)))
             return ApiResponse<LabCheckpoint>.Fail(
                 $"lab.checkpoint.nameConflict: lab '{labId}' already has a checkpoint named '{name}'.",
                 kind: ApiErrorKind.Conflict);
 
-        ApiResponse<Guid> create = await backend.CreateCheckpointAsync(owned.Data, name, kind, cancellationToken).ConfigureAwait(false);
-        if (!create.Success) return ApiResponse<LabCheckpoint>.Fail(
-            $"lab.checkpoint.createFailed: {create.Error}", kind: create.ErrorKind);
+        // Establish the reservation BEFORE submission. On any outcome that
+        // leaves us unable to conclude whether the submission landed — an
+        // OutcomeUnknown response, a backend throw, or a failing reconcile
+        // list — the reservation stays, and a later caller at the cap is
+        // refused. A deterministic non-OutcomeUnknown failure releases
+        // only THIS operation's reservation (the backend told us it did
+        // not land).
+        Guid operationId = Guid.NewGuid();
+        reservationsForLab[operationId] = new PendingCheckpointReservation(operationId, name, DateTime.UtcNow);
+
+        ApiResponse<Guid> create;
+        try
+        {
+            create = await backend.CreateCheckpointAsync(owned.Data, name, kind, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Ambiguous outcome: we don't know if submission landed. Keep
+            // the reservation and rethrow so the caller observes the
+            // original exception.
+            throw;
+        }
+
+        if (!create.Success)
+        {
+            if (create.ErrorKind != ApiErrorKind.OutcomeUnknown)
+            {
+                // Deterministic failure: backend told us the submission
+                // did not land. Release THIS operation's reservation only.
+                reservationsForLab.TryRemove(operationId, out _);
+            }
+            // OutcomeUnknown: keep reservation. Do NOT attempt name-based
+            // reconciliation — an unrelated submission could have taken
+            // that name, and attributing it to us would silently release
+            // the reservation the cap check relies on.
+            return ApiResponse<LabCheckpoint>.Fail(
+                $"lab.checkpoint.createFailed: {create.Error}", kind: create.ErrorKind);
+        }
+
+        // Success: the backend returned a concrete Guid that only this
+        // submission could have produced. Release THIS operation's
+        // reservation.
+        reservationsForLab.TryRemove(operationId, out _);
 
         // Read back the record so timestamp + parent are authoritative from Hyper-V.
         ApiResponse<IReadOnlyList<BackendCheckpoint>> after = await backend.ListCheckpointsAsync(owned.Data, cancellationToken).ConfigureAwait(false);
