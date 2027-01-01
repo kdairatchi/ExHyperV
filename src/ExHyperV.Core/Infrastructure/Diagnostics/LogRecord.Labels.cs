@@ -475,6 +475,9 @@ internal static partial class LogRecord
         "ResearchRunService", "ResearchRunTools", "ResearchSettingsAccessor", "ResearchSettingsLoader", "ResearchSettingsService",
         "GetCurrentAsync",
         "CheckBaseImageBounds", "ComputeBaseImageBoundHashAsync",
+        "WithLabLockAsync",
+        "CreateAsyncLocked", "StartAsyncLocked", "StopAsyncLocked", "DestroyAsyncLocked",
+        "CreateCheckpointAsyncLocked", "RestoreCheckpointAsyncLocked", "DeleteCheckpointAsyncLocked",
         "ResetAsync", "SetAllowedValuesAsync", "SetSafetyOverrideAsync", "StopAsync",
         "TightenAllowed", "Validate", "ValidatePendingAsync", "WriteValidatedAsync",
     };

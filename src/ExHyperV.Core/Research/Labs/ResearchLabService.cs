@@ -27,6 +27,7 @@ public sealed class ResearchLabService : IResearchLabService
     private readonly IResearchPathProbe pathProbe;
     private readonly LabPreflightGate preflight;
     private readonly Func<Stream, Lab, CancellationToken, Task> serialize;
+    private readonly TimeSpan mutationTimeout;
 
     /// <summary>Create a service rooted at <see cref="ResearchSettings.Default"/>.</summary>
     public ResearchLabService(ILabHyperVBackend backend) : this(ResearchSettings.Default, backend) { }
@@ -37,7 +38,7 @@ public sealed class ResearchLabService : IResearchLabService
 
     internal ResearchLabService(ResearchSettings settings, ILabHyperVBackend backend, IResearchPathProbe pathProbe,
         LabPreflightGate? preflight = null, Func<Stream, Lab, CancellationToken, Task>? serialize = null,
-        IResearchSettingsAccessor? accessor = null)
+        IResearchSettingsAccessor? accessor = null, TimeSpan? mutationTimeout = null)
     {
         this.pathProbe = pathProbe;
         this.preflight = preflight ?? new LabPreflightGate();
@@ -48,6 +49,7 @@ public sealed class ResearchLabService : IResearchLabService
         this.settings = settings;
         this.accessor = accessor;
         this.backend = backend;
+        this.mutationTimeout = mutationTimeout ?? ResearchRunTransaction.DefaultTimeout;
     }
 
     /// <summary>
@@ -77,6 +79,65 @@ public sealed class ResearchLabService : IResearchLabService
     {
         if (accessor is null) return ApiResponse<ResearchSettings>.Ok(settings);
         return await accessor.GetCurrentAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// R-09: per-lab transaction. Every mutating method runs inside the
+    /// lock keyed by the resolved owned folder, so two callers cannot
+    /// interleave read / policy-check / backend / write. The
+    /// underlying table is shared with <see cref="ResearchRunTransaction"/>
+    /// — the lock is a process-local per-directory semaphore and the
+    /// run/lab namespaces do not collide (different roots).
+    /// </summary>
+    /// <remarks>
+    /// The body runs with a fresh read-from-disk of the lab (no stale
+    /// caller-side <c>Lab</c> is passed through) so state transitions
+    /// re-check against the current manifest inside the critical
+    /// section. Timeout surfaces as <see cref="CoreErrorCode.OperationTimedOut"/>
+    /// under the <c>lab.lock.timeout</c> dotted code.
+    /// </remarks>
+    private async Task<ApiResponse<T>> WithLabLockAsync<T>(
+        string labId,
+        Func<ResolvedResearchPath, CancellationToken, Task<ApiResponse<T>>> body,
+        CancellationToken cancellationToken)
+    {
+        ApiResponse<ResolvedResearchPath> resolved = ResearchIdentity.ResolveLab(settings, labId);
+        if (!resolved.Success || resolved.Data is null)
+            return ApiResponse<T>.Fail(resolved.Error!, kind: resolved.ErrorKind, exception: resolved.Exception);
+
+        using ResearchRunTransaction? transaction = await ResearchRunTransaction.AcquireAsync(
+            resolved.Data.OwnedFolder, mutationTimeout, cancellationToken).ConfigureAwait(false);
+        if (transaction is null)
+            return ApiResponse<T>.Fail(
+                    "lab.lock.timeout: another update to this lab is still active.",
+                    kind: ApiErrorKind.OperationFailed)
+                .WithDiagnostic(CoreErrorCode.OperationTimedOut);
+
+        return await body(resolved.Data, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Non-generic overload for methods that return a bare
+    /// <see cref="ApiResponse"/>. Mirrors <see cref="WithLabLockAsync{T}"/>.
+    /// </summary>
+    private async Task<ApiResponse> WithLabLockAsync(
+        string labId,
+        Func<ResolvedResearchPath, CancellationToken, Task<ApiResponse>> body,
+        CancellationToken cancellationToken)
+    {
+        ApiResponse<ResolvedResearchPath> resolved = ResearchIdentity.ResolveLab(settings, labId);
+        if (!resolved.Success || resolved.Data is null)
+            return ApiResponse.Fail(resolved.Error!, kind: resolved.ErrorKind, exception: resolved.Exception);
+
+        using ResearchRunTransaction? transaction = await ResearchRunTransaction.AcquireAsync(
+            resolved.Data.OwnedFolder, mutationTimeout, cancellationToken).ConfigureAwait(false);
+        if (transaction is null)
+            return ApiResponse.Fail(
+                    "lab.lock.timeout: another update to this lab is still active.",
+                    kind: ApiErrorKind.OperationFailed)
+                .WithDiagnostic(CoreErrorCode.OperationTimedOut);
+
+        return await body(resolved.Data, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -239,7 +300,10 @@ public sealed class ResearchLabService : IResearchLabService
     }
 
     /// <inheritdoc/>
-    public async Task<ApiResponse<Lab>> CreateAsync(string labId, CancellationToken cancellationToken = default)
+    public Task<ApiResponse<Lab>> CreateAsync(string labId, CancellationToken cancellationToken = default)
+        => WithLabLockAsync<Lab>(labId, (resolved, ct) => CreateAsyncLocked(labId, ct), cancellationToken);
+
+    private async Task<ApiResponse<Lab>> CreateAsyncLocked(string labId, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ApiResponse<Lab> loaded = await GetAsync(labId, cancellationToken).ConfigureAwait(false);
@@ -485,7 +549,10 @@ public sealed class ResearchLabService : IResearchLabService
     }
 
     /// <inheritdoc/>
-    public async Task<ApiResponse<Lab>> StartAsync(string labId, CancellationToken cancellationToken = default)
+    public Task<ApiResponse<Lab>> StartAsync(string labId, CancellationToken cancellationToken = default)
+        => WithLabLockAsync<Lab>(labId, (resolved, ct) => StartAsyncLocked(labId, ct), cancellationToken);
+
+    private async Task<ApiResponse<Lab>> StartAsyncLocked(string labId, CancellationToken cancellationToken)
     {
         ApiResponse<Lab> loaded = await GetAsync(labId, cancellationToken).ConfigureAwait(false);
         if (!loaded.Success || loaded.Data is null) return loaded;
@@ -512,7 +579,10 @@ public sealed class ResearchLabService : IResearchLabService
     }
 
     /// <inheritdoc/>
-    public async Task<ApiResponse<Lab>> StopAsync(string labId, CancellationToken cancellationToken = default)
+    public Task<ApiResponse<Lab>> StopAsync(string labId, CancellationToken cancellationToken = default)
+        => WithLabLockAsync<Lab>(labId, (resolved, ct) => StopAsyncLocked(labId, ct), cancellationToken);
+
+    private async Task<ApiResponse<Lab>> StopAsyncLocked(string labId, CancellationToken cancellationToken)
     {
         ApiResponse<Lab> loaded = await GetAsync(labId, cancellationToken).ConfigureAwait(false);
         if (!loaded.Success || loaded.Data is null) return loaded;
@@ -539,14 +609,18 @@ public sealed class ResearchLabService : IResearchLabService
     }
 
     /// <inheritdoc/>
-    public async Task<ApiResponse<Lab>> DestroyAsync(string labId, LabConfirmation confirmation, CancellationToken cancellationToken = default)
+    public Task<ApiResponse<Lab>> DestroyAsync(string labId, LabConfirmation confirmation, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(confirmation);
         if (!string.Equals(confirmation.Key, "destroy", StringComparison.Ordinal))
-            return ApiResponse<Lab>.Fail(
+            return Task.FromResult(ApiResponse<Lab>.Fail(
                 "lab.destroy.confirmationKey.required: DestroyAsync requires a LabConfirmation with Key='destroy'.",
-                kind: ApiErrorKind.InvalidArgument);
+                kind: ApiErrorKind.InvalidArgument));
+        return WithLabLockAsync<Lab>(labId, (resolved, ct) => DestroyAsyncLocked(labId, ct), cancellationToken);
+    }
 
+    private async Task<ApiResponse<Lab>> DestroyAsyncLocked(string labId, CancellationToken cancellationToken)
+    {
         ApiResponse<Lab> loaded = await GetAsync(labId, cancellationToken).ConfigureAwait(false);
         if (!loaded.Success || loaded.Data is null) return loaded;
         Lab lab = loaded.Data;
@@ -668,13 +742,19 @@ public sealed class ResearchLabService : IResearchLabService
     }
 
     /// <inheritdoc/>
-    public async Task<ApiResponse<LabCheckpoint>> CreateCheckpointAsync(string labId, string name,
+    public Task<ApiResponse<LabCheckpoint>> CreateCheckpointAsync(string labId, string name,
         LabCheckpointKind kind = LabCheckpointKind.Standard, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(name))
-            return ApiResponse<LabCheckpoint>.Fail("lab.checkpoint.name.required: name must not be empty.",
-                kind: ApiErrorKind.InvalidArgument);
+            return Task.FromResult(ApiResponse<LabCheckpoint>.Fail(
+                "lab.checkpoint.name.required: name must not be empty.",
+                kind: ApiErrorKind.InvalidArgument));
+        return WithLabLockAsync<LabCheckpoint>(labId, (resolved, ct) => CreateCheckpointAsyncLocked(labId, name, kind, ct), cancellationToken);
+    }
 
+    private async Task<ApiResponse<LabCheckpoint>> CreateCheckpointAsyncLocked(string labId, string name,
+        LabCheckpointKind kind, CancellationToken cancellationToken)
+    {
         ApiResponse<Lab> loaded = await GetAsync(labId, cancellationToken).ConfigureAwait(false);
         if (!loaded.Success || loaded.Data is null) return ApiResponse<LabCheckpoint>.Fail(loaded.Error!, kind: loaded.ErrorKind);
         Lab lab = loaded.Data;
@@ -745,15 +825,19 @@ public sealed class ResearchLabService : IResearchLabService
     }
 
     /// <inheritdoc/>
-    public async Task<ApiResponse<Lab>> RestoreCheckpointAsync(string labId, Guid checkpointId,
+    public Task<ApiResponse<Lab>> RestoreCheckpointAsync(string labId, Guid checkpointId,
         LabConfirmation confirmation, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(confirmation);
         if (!string.Equals(confirmation.Key, "restore", StringComparison.Ordinal))
-            return ApiResponse<Lab>.Fail(
+            return Task.FromResult(ApiResponse<Lab>.Fail(
                 "lab.checkpoint.restore.confirmationKey.required: RestoreCheckpointAsync requires a LabConfirmation with Key='restore'.",
-                kind: ApiErrorKind.InvalidArgument);
+                kind: ApiErrorKind.InvalidArgument));
+        return WithLabLockAsync<Lab>(labId, (resolved, ct) => RestoreCheckpointAsyncLocked(labId, checkpointId, ct), cancellationToken);
+    }
 
+    private async Task<ApiResponse<Lab>> RestoreCheckpointAsyncLocked(string labId, Guid checkpointId, CancellationToken cancellationToken)
+    {
         ApiResponse<Lab> loaded = await GetAsync(labId, cancellationToken).ConfigureAwait(false);
         if (!loaded.Success || loaded.Data is null) return loaded;
         Lab lab = loaded.Data;
@@ -777,15 +861,19 @@ public sealed class ResearchLabService : IResearchLabService
     }
 
     /// <inheritdoc/>
-    public async Task<ApiResponse> DeleteCheckpointAsync(string labId, Guid checkpointId,
+    public Task<ApiResponse> DeleteCheckpointAsync(string labId, Guid checkpointId,
         LabConfirmation confirmation, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(confirmation);
         if (!string.Equals(confirmation.Key, "deleteCheckpoint", StringComparison.Ordinal))
-            return ApiResponse.Fail(
+            return Task.FromResult(ApiResponse.Fail(
                 "lab.checkpoint.delete.confirmationKey.required: DeleteCheckpointAsync requires a LabConfirmation with Key='deleteCheckpoint'.",
-                kind: ApiErrorKind.InvalidArgument);
+                kind: ApiErrorKind.InvalidArgument));
+        return WithLabLockAsync(labId, (resolved, ct) => DeleteCheckpointAsyncLocked(labId, checkpointId, ct), cancellationToken);
+    }
 
+    private async Task<ApiResponse> DeleteCheckpointAsyncLocked(string labId, Guid checkpointId, CancellationToken cancellationToken)
+    {
         ApiResponse<Lab> loaded = await GetAsync(labId, cancellationToken).ConfigureAwait(false);
         if (!loaded.Success || loaded.Data is null)
             return ApiResponse.Fail(loaded.Error!, kind: loaded.ErrorKind);

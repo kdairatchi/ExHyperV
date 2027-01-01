@@ -52,7 +52,7 @@ is the master table below; product stories continue to live under
 | R-06 | Effective-settings wiring reaches consumers | #15 (partial) | P1 | — | **VERIFIED** |
 | R-07 | Atomic manifest publication for runs and labs | #14 (both sinks) | P1 | R-01 | **VERIFIED** |
 | R-08 | Per-run read-check-write transaction | #13 | P1 | R-01, R-07 | **VERIFIED** |
-| R-09 | Per-lab transaction and checkpoint-cap reservation | #11 | P1 | R-01, R-06, R-07 | BACKLOG |
+| R-09 | Per-lab transaction and checkpoint-cap reservation | #11 | P1 | R-01, R-06, R-07 | **REVIEW** |
 | R-10 | Partial teardown becomes retryable | #9 | P1 | R-01, R-07, R-09 | BACKLOG |
 | R-11 | Write-once completion publication | #7 (partial) | P1 | R-01, R-07 | **VERIFIED** |
 | R-12 | Cancellation records terminal state + completion | #10 (partial) | P1 | R-08, R-11 | **VERIFIED** |
