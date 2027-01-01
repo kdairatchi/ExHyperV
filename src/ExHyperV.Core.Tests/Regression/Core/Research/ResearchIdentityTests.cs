@@ -27,6 +27,8 @@ public sealed class ResearchIdentityTests
     private string tempRoot = string.Empty;
     private string probeDir = string.Empty;
     private string probeSentinel = string.Empty;
+    private string baseImagesRoot = string.Empty;
+    private string baseImageFixture = string.Empty;
     private ResearchSettings settings = ResearchSettings.Default;
 
     [TestInitialize]
@@ -40,12 +42,18 @@ public sealed class ResearchIdentityTests
         probeSentinel = Path.Combine(probeDir, "secret.txt");
         File.WriteAllText(probeSentinel, "sentinel bytes — must survive every negative test.\n");
 
+        baseImagesRoot = Path.Combine(tempRoot, "research", "base-images");
+        Directory.CreateDirectory(baseImagesRoot);
+        baseImageFixture = Path.Combine(baseImagesRoot, "base.vhdx");
+        File.WriteAllText(baseImageFixture, "identity-test base image fixture");
+
         settings = ResearchSettings.Default with
         {
             Paths = PathConfig.Default with
             {
                 Workspaces = Path.Combine(tempRoot, "research", "labs"),
                 Evidence = Path.Combine(tempRoot, "research", "evidence"),
+                BaseImages = baseImagesRoot,
             },
         };
         Directory.CreateDirectory(settings.Paths.Workspaces);
@@ -185,7 +193,7 @@ public sealed class ResearchIdentityTests
         // the Lab record's shape. Only the LabId field is mutated to a
         // mismatched value.
         ResearchLabService service = new(settings, new StubLabHyperVBackend());
-        Lab original = (await service.PlanAsync(BuildMinimalResolvedProfile(), baseImagePath: "base.vhdx")).Data!;
+        Lab original = (await service.PlanAsync(BuildMinimalResolvedProfile(), baseImagePath: baseImageFixture)).Data!;
         Lab wrongIdentity = original with { LabId = Guid.CreateVersion7().ToString("D") };
         string manifest = Path.Combine(settings.Paths.Workspaces, original.LabId, "lab.json");
         File.WriteAllText(manifest, JsonSerializer.Serialize(wrongIdentity, LabJsonContext.Default.Lab));
@@ -237,7 +245,7 @@ public sealed class ResearchIdentityTests
         ResearchLabService labs = new(settings, new StubLabHyperVBackend());
         var profile = BuildMinimalResolvedProfile();
         Run run = (await runs.PlanAsync(profile, "lab-a")).Data!;
-        Lab lab = (await labs.PlanAsync(profile, "base.vhdx")).Data!;
+        Lab lab = (await labs.PlanAsync(profile, baseImageFixture)).Data!;
         WriteFixture(settings.Paths.Evidence, "other-run", "run.json",
             JsonSerializer.Serialize(run, RunJsonContext.Default.Run));
         WriteFixture(settings.Paths.Workspaces, "other-lab", "lab.json",
@@ -254,7 +262,7 @@ public sealed class ResearchIdentityTests
     public async Task LegacyProvisionedLabCannotStartByNameAlone()
     {
         ResearchLabService labs = new(settings, new StubLabHyperVBackend());
-        Lab lab = (await labs.PlanAsync(BuildMinimalResolvedProfile(), "base.vhdx")).Data!;
+        Lab lab = (await labs.PlanAsync(BuildMinimalResolvedProfile(), baseImageFixture)).Data!;
         WriteFixture(settings.Paths.Workspaces, lab.LabId, "lab.json",
             JsonSerializer.Serialize(lab with { State = LabState.Provisioned }, LabJsonContext.Default.Lab));
 
@@ -268,7 +276,7 @@ public sealed class ResearchIdentityTests
     public async Task LiveOwnershipCheckRejectsADifferentDiskAtTheBoundPath()
     {
         ResearchLabService labs = new(settings, new StubLabHyperVBackend());
-        Lab lab = (await labs.PlanAsync(BuildMinimalResolvedProfile(), "base.vhdx")).Data!;
+        Lab lab = (await labs.PlanAsync(BuildMinimalResolvedProfile(), baseImageFixture)).Data!;
         File.WriteAllText(lab.DifferencingDiskPath, "original disk fixture");
         string boundIdentity = HostDiskResource.Image(lab.DifferencingDiskPath);
         string replacement = lab.DifferencingDiskPath + ".fixture";
@@ -286,7 +294,7 @@ public sealed class ResearchIdentityTests
     public async Task LiveOwnershipCheckRequiresTheBoundVmInItsOwnedHome()
     {
         ResearchLabService labs = new(settings, new StubLabHyperVBackend());
-        Lab lab = (await labs.PlanAsync(BuildMinimalResolvedProfile(), "base.vhdx")).Data!;
+        Lab lab = (await labs.PlanAsync(BuildMinimalResolvedProfile(), baseImageFixture)).Data!;
         File.WriteAllText(lab.DifferencingDiskPath, "disk fixture");
         Guid vmId = Guid.NewGuid();
         lab = lab with { Resources = new(vmId, HostDiskResource.Image(lab.DifferencingDiskPath)) };

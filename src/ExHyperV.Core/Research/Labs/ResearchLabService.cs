@@ -94,6 +94,20 @@ public sealed class ResearchLabService : IResearchLabService
                 kind: ApiErrorKind.InvalidArgument, exception: ex);
         }
 
+        // R-05: bound the researcher-supplied path to the configured
+        // BaseImages root (or the approved alternative, when set). The
+        // reparse-point refusal comes BEFORE the read check so a
+        // symlink escape does not leak a read into the target file.
+        ApiResponse<Lab> boundsCheck = CheckBaseImageBounds(baseImagePath);
+        if (!boundsCheck.Success) return boundsCheck;
+
+        // Pin a plan-time header+size SHA-256 so a mid-flight parent
+        // swap between plan and create fails closed. Header-only keeps
+        // the measurement O(KB), not O(image size).
+        ApiResponse<string> bound = await ComputeBaseImageBoundHashAsync(baseImagePath, cancellationToken).ConfigureAwait(false);
+        if (!bound.Success || bound.Data is null)
+            return ApiResponse<Lab>.Fail(bound.Error!, kind: bound.ErrorKind, exception: bound.Exception);
+
         string labId = Guid.CreateVersion7().ToString("D");
         // Resolve the freshly-generated id to produce the canonical owned
         // folder; Plan is the first filesystem touch for this lab.
@@ -105,7 +119,7 @@ public sealed class ResearchLabService : IResearchLabService
         string diffDiskPath = Path.Combine(workspace, DifferencingDiskFileName);
         string vmName = GetVmName(labId);
 
-        Lab lab = new(
+        Lab lab = new Lab(
             LabId: labId,
             DisplayName: displayName,
             ProfileId: resolved.Profile.Id,
@@ -121,9 +135,107 @@ public sealed class ResearchLabService : IResearchLabService
             StateReason: null,
             CreatedAtUtc: now,
             LastTransitionAtUtc: now,
-            DiskGiB: resolved.Profile.Resources.DiskGiB);
+            DiskGiB: resolved.Profile.Resources.DiskGiB)
+        {
+            BaseImageBoundHash = bound.Data,
+        };
 
         return await WriteAsync(lab, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// R-05 plan-time gate: extension, configured-root containment,
+    /// workspace-root refusal, reparse-point refusal. Exists + readable
+    /// is checked by <see cref="ComputeBaseImageBoundHashAsync"/>.
+    /// </summary>
+    private ApiResponse<Lab> CheckBaseImageBounds(string canonicalPath)
+    {
+        if (!string.Equals(Path.GetExtension(canonicalPath), ".vhdx", StringComparison.OrdinalIgnoreCase))
+            return ApiResponse<Lab>.Fail(
+                $"lab.baseImagePath.unsupportedExtension: base image must have a .vhdx extension (got '{Path.GetExtension(canonicalPath)}').",
+                kind: ApiErrorKind.InvalidArgument);
+
+        string canonicalWorkspaces = Path.GetFullPath(settings.Paths.Workspaces);
+        if (IsDescendantOf(canonicalPath, canonicalWorkspaces))
+            return ApiResponse<Lab>.Fail(
+                $"lab.baseImagePath.insideWorkspaces: base image at '{canonicalPath}' is a descendant of Paths.Workspaces — workspace descendants are another lab's disposable disks.",
+                kind: ApiErrorKind.InvalidArgument);
+
+        string canonicalBaseImages = Path.GetFullPath(settings.Paths.BaseImages);
+        bool underPrimary = IsDescendantOf(canonicalPath, canonicalBaseImages);
+        bool underAlternative = false;
+        if (!underPrimary && !string.IsNullOrWhiteSpace(settings.Paths.ApprovedAlternativeBaseImages))
+        {
+            string alt = Path.GetFullPath(settings.Paths.ApprovedAlternativeBaseImages!);
+            underAlternative = IsDescendantOf(canonicalPath, alt);
+        }
+        if (!underPrimary && !underAlternative)
+            return ApiResponse<Lab>.Fail(
+                $"lab.baseImagePath.outsideApprovedRoot: base image at '{canonicalPath}' must be a descendant of Paths.BaseImages ('{canonicalBaseImages}') or of Paths.ApprovedAlternativeBaseImages.",
+                kind: ApiErrorKind.InvalidArgument);
+
+        FileAttributes? attrs = pathProbe.ReadAttributes(canonicalPath);
+        if (attrs is not null && (attrs.Value & FileAttributes.ReparsePoint) != 0)
+            return ApiResponse<Lab>.Fail(
+                $"lab.baseImagePath.reparsePoint: base image at '{canonicalPath}' is a reparse point (symlink/junction). Reparse-point files can escape the configured BaseImages root.",
+                kind: ApiErrorKind.InvalidArgument);
+
+        return ApiResponse<Lab>.Ok(null!);
+    }
+
+    private static bool IsDescendantOf(string candidate, string ancestor)
+    {
+        string a = ancestor.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string c = candidate.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (c.Length <= a.Length) return false;
+        if (!c.StartsWith(a, StringComparison.OrdinalIgnoreCase)) return false;
+        char boundary = c[a.Length];
+        return boundary == Path.DirectorySeparatorChar || boundary == Path.AltDirectorySeparatorChar;
+    }
+
+    private const int BaseImageHeaderBytes = 64 * 1024;
+
+    private static async Task<ApiResponse<string>> ComputeBaseImageBoundHashAsync(string canonicalPath, CancellationToken cancellationToken)
+    {
+        byte[] header;
+        long size;
+        try
+        {
+            using FileStream stream = new(canonicalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            size = stream.Length;
+            int toRead = (int)Math.Min(size, BaseImageHeaderBytes);
+            header = new byte[toRead];
+            int offset = 0;
+            while (offset < toRead)
+            {
+                int n = await stream.ReadAsync(header.AsMemory(offset, toRead - offset), cancellationToken).ConfigureAwait(false);
+                if (n <= 0) break;
+                offset += n;
+            }
+            if (offset < toRead) Array.Resize(ref header, offset);
+        }
+        catch (FileNotFoundException ex)
+        {
+            return ApiResponse<string>.Fail($"lab.baseImagePath.missing: {ex.Message}",
+                kind: ApiErrorKind.NotFound, exception: ex);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return ApiResponse<string>.Fail($"lab.baseImagePath.readable.failed: {ex.Message}",
+                kind: ApiErrorKind.AccessDenied, exception: ex);
+        }
+        catch (Exception ex) when (ex is IOException or DirectoryNotFoundException)
+        {
+            return ApiResponse<string>.Fail($"lab.baseImagePath.readable.failed: {ex.Message}",
+                kind: ApiErrorKind.OperationFailed, exception: ex);
+        }
+
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        byte[] sizeBytes = new byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(sizeBytes, size);
+        sha.TransformBlock(header, 0, header.Length, null, 0);
+        sha.TransformFinalBlock(sizeBytes, 0, sizeBytes.Length);
+        return ApiResponse<string>.Ok(Convert.ToHexString(sha.Hash!).ToLowerInvariant());
     }
 
     /// <inheritdoc/>
@@ -175,6 +287,24 @@ public sealed class ResearchLabService : IResearchLabService
         if (!freshness.Success) return ApiResponse<Lab>.FromFailure(freshness);
 
         cancellationToken.ThrowIfCancellationRequested();
+
+        // R-05: re-verify the plan-time pinned header+size SHA-256.
+        // A mid-flight parent swap (file replaced between Plan and
+        // Create) produces a different hash and is refused before any
+        // backend call. Old manifests written before R-05 will not
+        // carry a BoundHash; we do not retro-fail them — they go
+        // through the previous code path. New plans always carry it.
+        if (!string.IsNullOrEmpty(lab.BaseImageBoundHash))
+        {
+            ApiResponse<string> recomputed = await ComputeBaseImageBoundHashAsync(lab.BaseImagePath, cancellationToken).ConfigureAwait(false);
+            if (!recomputed.Success || recomputed.Data is null)
+                return ApiResponse<Lab>.Fail(recomputed.Error!, kind: recomputed.ErrorKind, exception: recomputed.Exception);
+            if (!string.Equals(recomputed.Data, lab.BaseImageBoundHash, StringComparison.OrdinalIgnoreCase))
+                return ApiResponse<Lab>.Fail(
+                    $"lab.baseImage.hashMismatch: base image at '{lab.BaseImagePath}' changed between plan and create (pinned header+size hash does not match). Re-plan to bind to the current image.",
+                    kind: ApiErrorKind.InvalidState);
+        }
+
         Directory.CreateDirectory(createPath.Data.OwnedFolder);
 
         // Step 1: create differencing disk.

@@ -26,8 +26,31 @@ public sealed record PathConfig(
     string Workspaces,
     string Evidence)
 {
+    // Declared BEFORE Default so that Default's constructor's init-only
+    // property initializers observe the resolved path, not default(string) = null.
+    private static readonly string DefaultBaseImages = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "ExHyperV", "Research", "base-images");
+
     /// <summary>Shipped defaults rooted under <c>%LOCALAPPDATA%\ExHyperV\Research</c>.</summary>
     public static PathConfig Default { get; } = BuildDefault();
+
+    /// <summary>
+    /// Root directory for approved base images. R-05 bounds
+    /// researcher-supplied base VHDX paths to this directory (or
+    /// <see cref="ApprovedAlternativeBaseImages"/>, if configured) so
+    /// a lab cannot parent its differencing disk off a workspace-local
+    /// file belonging to another lab.
+    /// </summary>
+    public string BaseImages { get; init; } = DefaultBaseImages;
+
+    /// <summary>
+    /// Optional second approved root for researcher-supplied base
+    /// images that cannot live under <see cref="BaseImages"/> — e.g.
+    /// a read-only corpus mounted from a shared disk. When null, only
+    /// <see cref="BaseImages"/> is accepted.
+    /// </summary>
+    public string? ApprovedAlternativeBaseImages { get; init; }
 
     private static PathConfig BuildDefault()
     {

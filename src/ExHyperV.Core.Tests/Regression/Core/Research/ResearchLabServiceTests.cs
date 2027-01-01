@@ -43,6 +43,9 @@ public sealed class ResearchLabServiceTests
     {
         workspaceRoot = Path.Combine(Path.GetTempPath(), "ExHyperV-LabTests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(workspaceRoot);
+        // R-05: base image must live under the configured BaseImages root.
+        // Keeping it next to Workspaces/Evidence under workspaceRoot keeps
+        // the fixture tree local to one temp directory.
         baseImagePath = Path.Combine(workspaceRoot, "base.vhdx");
         File.WriteAllText(baseImagePath, "test base image");
         settings = ResearchSettings.Default with
@@ -51,6 +54,7 @@ public sealed class ResearchLabServiceTests
             {
                 Workspaces = Path.Combine(workspaceRoot, "labs"),
                 Evidence = Path.Combine(workspaceRoot, "evidence"),
+                BaseImages = workspaceRoot,
             },
         };
     }
@@ -80,22 +84,22 @@ public sealed class ResearchLabServiceTests
     }
 
     [TestMethod]
-    public async Task Create_MissingBaseImageCannotPassPreflightOrReachBackend()
+    public async Task Plan_MissingBaseImage_IsRejectedAtPlanTime_NoManifestWritten()
     {
+        // R-05 tightened this from a preflight-time probe to a
+        // plan-time refusal: the header+size SHA-256 cannot be pinned
+        // if the file isn't there, so Plan returns Fail. No manifest
+        // is written, no backend touched.
         StubBackend backend = new();
         ResearchLabService service = CreateService(backend);
         string missingImage = Path.Combine(workspaceRoot, "missing.vhdx");
-        Lab planned = (await service.PlanAsync(BuildResolved(), missingImage)).Data!;
-        string manifestPath = Path.Combine(settings.Paths.Workspaces, planned.LabId, "lab.json");
-        string before = await File.ReadAllTextAsync(manifestPath);
 
-        ApiResponse<Lab> result = await service.CreateAsync(planned.LabId);
+        ApiResponse<Lab> result = await service.PlanAsync(BuildResolved(), missingImage);
 
-        Assert.IsFalse(result.Success);
-        StringAssert.Contains(result.Error!, "lab.preflight.blocking");
+        Assert.IsFalse(result.Success, "A missing base image must fail plan outright — no orphan manifest.");
+        StringAssert.Contains(result.Error!, "lab.baseImagePath.missing");
         Assert.IsEmpty(backend.DisksCreated);
         Assert.IsEmpty(backend.VmsCreated);
-        Assert.AreEqual(before, await File.ReadAllTextAsync(manifestPath));
     }
 
     [TestMethod]

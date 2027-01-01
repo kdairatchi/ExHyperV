@@ -48,8 +48,8 @@ is the master table below; product stories continue to live under
 | R-02 | Manifest-entry containment in the evidence verifier | #1 | P0 | R-01 | **VERIFIED** |
 | R-03 | No-follow bundle inventory (writer + verifier) | #2 + #8 (one defect per ORACLE) | P0 | R-01 | **VERIFIED** (static-link class only) |
 | R-04 | Enforce host preflight before provisioning | NEW-001 | P0 | R-01 | **VERIFIED** |
-| R-05 | Baseline image ownership and identity binding | #5 (partial) | P1 | R-01, R-04, R-06 | BACKLOG |
-| R-06 | Effective-settings wiring reaches consumers | #15 (partial) | P1 | — | **REVIEW** |
+| R-05 | Baseline image ownership and identity binding | #5 (partial) | P1 | R-01, R-04, R-06 | **REVIEW** |
+| R-06 | Effective-settings wiring reaches consumers | #15 (partial) | P1 | — | **VERIFIED** |
 | R-07 | Atomic manifest publication for runs and labs | #14 (both sinks) | P1 | R-01 | **VERIFIED** |
 | R-08 | Per-run read-check-write transaction | #13 | P1 | R-01, R-07 | **VERIFIED** |
 | R-09 | Per-lab transaction and checkpoint-cap reservation | #11 | P1 | R-01, R-06, R-07 | BACKLOG |

@@ -71,7 +71,19 @@ public sealed record Lab(
     DateTime LastTransitionAtUtc,
     Guid? RestoredFromCheckpointId = null,
     LabResourceBinding? Resources = null,
-    int? DiskGiB = null);
+    int? DiskGiB = null)
+{
+    /// <summary>
+    /// R-05 plan-time binding: SHA-256 of the base image's first
+    /// <c>64 KiB</c> + the file size as 8-byte little-endian bytes,
+    /// captured at <see cref="IResearchLabService.PlanAsync"/> and
+    /// re-verified at <see cref="IResearchLabService.CreateAsync"/>.
+    /// A mid-flight swap of the parent VHDX fails closed at create.
+    /// Not required when a historical manifest omits it (init-only
+    /// with null default for backward compatibility).
+    /// </summary>
+    public string? BaseImageBoundHash { get; init; }
+}
 
 /// <summary>The created Hyper-V VM GUID and the differencing disk's host file identity.</summary>
 public sealed record LabResourceBinding(Guid VmId, string DiskIdentity);

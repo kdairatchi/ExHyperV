@@ -50,6 +50,7 @@ public sealed class ResearchLabToolsTests
             {
                 Workspaces = Path.Combine(workspaceRoot, "labs"),
                 Evidence = Path.Combine(workspaceRoot, "evidence"),
+                BaseImages = workspaceRoot,
             },
         };
     }

@@ -51,6 +51,7 @@ public sealed class ResearchSettingsEnforcementTests
                 OverlayAllowedValues = Path.Combine(root, "allowed-values.json"),
                 Workspaces = workspaceRoot,
                 Evidence = evidenceRoot,
+                BaseImages = root,
             },
         };
     }
