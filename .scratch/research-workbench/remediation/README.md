@@ -73,10 +73,139 @@ passed independent ORACLE verification 2026-12-31** — see
 concurrent-mutation class separated from R-03 is tracked as R-20
 (BACKLOG P3) with documented limitations. R-06 is in active REVIEW
 after the multi-consumer migration slice (in progress 2026-12-31 fourth).
-R-05, R-09, R-10, R-13 and R-15 are blocked by dependencies. The 11
+R-10, R-13 and R-15 are blocked by dependencies. The 11
 checkpoint MCP failures and live Hyper-V qualification remain open. See the
 [R-01 review](review-r01.md) and the
 [decision record](../../../docs/adr/0002-canonical-research-identity-and-ownership.md).
+
+### 2027-01-01 ORACLE closure corrections on R-05 and R-09 — canonicalisation + operation-specific reservations
+
+ORACLE's second-pass verdict kept both tickets in REVIEW and named the
+remaining closure blockers: R-05 needed a canonicalise-once baseline
+path with a noncanonical-persisted-path regression, plus Lab
+documentation correcting the bound-hash scope; R-09 needed
+operation-specific reservation tracking in place of the earlier
+count-based inference (which still auto-released on
+name/count drift) with coverage for unrelated arrivals, late
+completion, multiple outstanding ops, re-list exceptions and service
+re-instantiation.
+
+**R-05 closure:**
+- `CheckBaseImageBounds` now begins with a `Path.GetFullPath`
+  idempotence check — a persisted value that is not byte-identical to
+  its own canonical form is refused with `lab.baseImagePath.notCanonical`
+  at Create, before the approved-root check, the reparse walk, the
+  preflight read, the hash recomputation, or any backend call.
+- `Lab.BaseImagePath` XML docs updated to make the canonicalise-once
+  contract and the "refuse and re-plan" recovery path explicit.
+- `Lab.BaseImageBoundHash` XML docs updated to spell out the bounded
+  scope (header + size, O(KB)) and explicitly disclaim full-file
+  identity and race-proof integrity.
+- New regression `Create_RefusesNoncanonicalPersistedBaseImagePath`
+  plants a traversal-laden path in the manifest and asserts refusal
+  with zero backend calls.
+
+**R-09 closure:**
+- The process-local reservation ledger changed from
+  `ConcurrentDictionary<string, int>` (count-based) to
+  `ConcurrentDictionary<string, ConcurrentDictionary<Guid, PendingCheckpointReservation>>`
+  (operation-specific). Each reservation carries a service-minted
+  `OperationId`, a diagnostic `Name` and a `RequestedAtUtc` stamp —
+  `Name` is diagnostic only and never drives release.
+- Reservations are now **established before** `backend.CreateCheckpointAsync`
+  submission and released only on authoritative evidence for THAT
+  specific operation: a concrete success Guid, or a deterministic
+  non-OutcomeUnknown failure. OutcomeUnknown, backend throws, and any
+  follow-up reconciliation failure **preserve** the reservation.
+- Removed the swap-to-success-by-name-match branch on OutcomeUnknown
+  (an unrelated arrival could steal attribution).
+- Removed the opportunistic "observed above reserved" count-based
+  auto-release on entry.
+- Restart behavior is documented: reservations are process-local,
+  lost on service re-instantiation — capacity re-opens by design.
+  Durable reservation state would require a file-backed ledger
+  colocated with the lab manifest; not in scope for this closure.
+- New regressions in `ResearchLabTransactionTests`:
+  - `OutcomeUnknownCreate_DoesNotSwapToSuccessByLateNameMatch`
+  - `TwoOutcomeUnknowns_AccumulateReservationsAgainstCap`
+  - `CreateCheckpoint_BackendThrow_PreservesReservation`
+  - `ServiceReinstantiation_ForgetsReservations_ByDesign`
+
+**Cumulative qualification after closure:**
+- Focused `ResearchBaseImageBindingTests` + `ResearchLabTransactionTests`:
+  **23 / 23 / 0** (0 fail, 0 skip).
+- Full Core: **2094 / 2064 / 0 / 30** (+5 new tests vs prior 2089
+  baseline; zero regressions; same 30 opt-in Hyper-V skips).
+- Full MCP: **263 / 252 / 11 / 0** — same pre-existing 11 failures
+  (catalog/contract-review/localization), none touched by this closure.
+
+Working-tree only at this point. Branch tip remains `700107f2`; no
+commit, no push, no fingerprint change, no contract change. Both
+tickets stay in **REVIEW** pending independent qualification.
+
+### 2027-01-01 ORACLE feedback on R-05 and R-09 — first-pass corrections
+
+ORACLE returned partially-confirmed verdicts on both tickets at
+`700107f2`, keeping them in REVIEW and flagging six corrections
+(three per ticket, all P0 or P1). All six were implemented in the
+working tree ahead of any new commit:
+
+**R-05 ORACLE P0 corrections:**
+- Ancestor-aware ownership check: `CheckBaseImageBounds` now walks
+  every ancestor component via
+  `ReparsePointSafety.EnsureNoReparseAncestors`. A file beneath a
+  symlinked ancestor under BaseImages is refused with
+  `lab.baseImagePath.reparsePoint`.
+- Approved-root and bound-hash re-check at Create: `CreateAsyncLocked`
+  re-runs `CheckBaseImageBounds(lab.BaseImagePath)` BEFORE preflight
+  reads the file, so a path that moved outside the approved roots
+  between Plan and Create fails before any preflight read leaks bytes
+  from a retargeted file.
+- Unbound legacy plans fail closed: a lab manifest without
+  `BaseImageBoundHash` is refused with
+  `lab.baseImage.boundHash.required` at CreateAsync with zero backend
+  calls. The previous "we do not retro-fail them" branch is removed.
+
+Three new tests added to `ResearchBaseImageBindingTests`
+(`Plan_RejectsBaseImageUnderLinkedAncestorDirectory`,
+`Create_RefusesUnboundPlan_WithZeroBackendCalls`,
+`Create_RechecksApprovedRootAndRefuses_WhenBaseImageNoLongerUnderApprovedRoot`).
+
+**R-09 ORACLE P0/P1/P2 corrections:**
+- OutcomeUnknown reservation retained against cap: a process-local
+  `pendingCheckpointReservations` dictionary keyed by owned folder
+  accumulates one outstanding reservation per OutcomeUnknown
+  submission whose checkpoint did not subsequently appear in
+  `ListCheckpointsAsync`. The cap check compares
+  `existing.Count + pendingReservations` against the cap, so a later
+  caller cannot slip past while a prior create is in flight-unknown.
+  Opportunistic on-entry reconcile decrements the shadow when
+  observed entries exceed the reserved baseline.
+- Destroy-first cross-operation linearisation: new
+  `DestroyThenQueuedStart_StartWaitsForLease_ThenRejectsDestroyedState`
+  exercises the spec's named guarantee with a deterministic ordering
+  (Destroy-first makes the race non-flaky because Destroy accepts any
+  non-Destroyed state).
+- Cancellation and timeout assertions:
+  `QueuedOperation_Cancellation_SurfacesOperationCanceled` and
+  `QueuedOperation_Timeout_SurfacesLabLockTimeout` pin the separable
+  surfaces for each waiter-side exit path.
+- Recovery test tightened: `LabLock_NotLeaked_OnBackendFailure` now
+  asserts the injected `InvalidOperationException` actually reached
+  the test, guarding against silent swallowing.
+- Diagnostic naming: `lab.checkpoint.limitReached` renamed to
+  `lab.checkpoint.capReached` in source + four test assertions across
+  three test files, matching the ticket's acceptance criterion
+  verbatim.
+
+Four new tests added to `ResearchLabTransactionTests`. Worklist and
+documentation updated; no push, no fingerprint change, no contract
+change. Current branch tip is still `700107f2` — corrections are in
+the working tree and will be committed only after ORACLE re-verifies.
+
+Final suite totals after corrections:
+- Core: **2089 / 2059 / 0 / 30** (unchanged fail/skip; +7 new tests).
+- MCP: **263 / 252 / 11 / 0** (same pre-existing 11).
 
 ## Finding → ticket map
 
