@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using ExHyperV.Research;
 using ExHyperV.Tools;
@@ -74,6 +76,230 @@ public sealed class ResearchRunServiceTests
         Assert.IsTrue(a.Success && b.Success);
         Assert.IsTrue(string.CompareOrdinal(a.Data!.RunId, b.Data!.RunId) < 0,
             "UUIDv7 strings must sort lexicographically in creation order.");
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RunWrite_InterruptedSerializationPreservesPriorBytes(bool cancel)
+    {
+        var baseline = new ResearchRunService(settings);
+        Run run = (await baseline.PlanAsync(BuildResolvedProfile(), "lab")).Data!;
+        string manifest = Path.Combine(settings.Paths.Evidence, run.RunId, "run.json");
+        byte[] before = await File.ReadAllBytesAsync(manifest);
+        using var cancellation = new CancellationTokenSource();
+        var service = new ResearchRunService(settings, ResearchPathProbe.Instance, async (stream, _, token) =>
+        {
+            await stream.WriteAsync("{"u8.ToArray(), token);
+            await stream.FlushAsync(token);
+            if (!cancel) throw new IOException("simulated partial write");
+            cancellation.Cancel();
+            token.ThrowIfCancellationRequested();
+        });
+
+        if (cancel)
+            await Assert.ThrowsAsync<OperationCanceledException>(
+                () => service.AddConfirmationAsync(run.RunId, "start", cancellationToken: cancellation.Token));
+        else
+            StringAssert.Contains((await service.AddConfirmationAsync(run.RunId, "start")).Error, "run.manifest.writeFailed");
+
+        CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(manifest));
+        CollectionAssert.AreEqual(new[] { manifest }, Directory.GetFileSystemEntries(Path.GetDirectoryName(manifest)!));
+        Assert.IsTrue((await service.GetAsync(run.RunId)).Success);
+    }
+
+    [TestMethod]
+    public async Task RunWrite_FailedReplacementPreservesManifestAndRemovesStaging()
+    {
+        if (!OperatingSystem.IsWindows()) Assert.Inconclusive("Windows sharing semantics are required.");
+        var service = new ResearchRunService(settings);
+        Run run = (await service.PlanAsync(BuildResolvedProfile(), "lab")).Data!;
+        string directory = Path.Combine(settings.Paths.Evidence, run.RunId);
+        string manifest = Path.Combine(directory, "run.json");
+        byte[] before = await File.ReadAllBytesAsync(manifest);
+        using var readLease = new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+        var result = await service.AddConfirmationAsync(run.RunId, "start");
+
+        Assert.IsFalse(result.Success);
+        Assert.AreEqual(ApiErrorKind.AccessDenied, result.ErrorKind);
+        StringAssert.Contains(result.Error, "run.manifest.accessDenied");
+        CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(manifest));
+        CollectionAssert.AreEqual(new[] { manifest }, Directory.GetFileSystemEntries(directory));
+    }
+
+    [TestMethod]
+    public async Task RunWrite_SuccessPublishesToSameManifestAndUpdatesWriteTime()
+    {
+        var service = new ResearchRunService(settings);
+        Run run = (await service.PlanAsync(BuildResolvedProfile(), "lab")).Data!;
+        string directory = Path.Combine(settings.Paths.Evidence, run.RunId);
+        string manifest = Path.Combine(directory, "run.json");
+        DateTime priorTime = DateTime.UtcNow.AddMinutes(-5);
+        File.SetLastWriteTimeUtc(manifest, priorTime);
+
+        var result = await service.AddConfirmationAsync(run.RunId, "start");
+
+        Assert.IsTrue(result.Success, result.Error);
+        Assert.IsTrue(File.GetLastWriteTimeUtc(manifest) > priorTime);
+        Assert.AreEqual("start", (await service.GetAsync(run.RunId)).Data!.Confirmations.Single().Key);
+        CollectionAssert.AreEqual(new[] { manifest }, Directory.GetFileSystemEntries(directory));
+    }
+
+    [TestMethod]
+    public async Task RunWrite_ReadDuringStagingSeesPreviousSnapshot()
+    {
+        var baseline = new ResearchRunService(settings);
+        Run run = (await baseline.PlanAsync(BuildResolvedProfile(), "lab")).Data!;
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ResearchRunService(settings, ResearchPathProbe.Instance, async (stream, value, token) =>
+        {
+            writing.TrySetResult();
+            await release.Task.WaitAsync(token);
+            await JsonSerializer.SerializeAsync(stream, value, RunJsonContext.Default.Run, token);
+        });
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var mutation = service.AddConfirmationAsync(run.RunId, "start", cancellationToken: budget.Token);
+        try
+        {
+            await writing.Task.WaitAsync(budget.Token);
+            var snapshot = await service.GetAsync(run.RunId, budget.Token);
+            Assert.IsTrue(snapshot.Success, snapshot.Error);
+            Assert.IsEmpty(snapshot.Data!.Confirmations);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await mutation;
+        }
+
+        Assert.IsTrue(mutation.Result.Success, mutation.Result.Error);
+        Assert.AreEqual("start", (await service.GetAsync(run.RunId)).Data!.Confirmations.Single().Key);
+    }
+
+    [TestMethod]
+    public async Task ConcurrentConfirmationsBothPersistAcrossServiceInstances()
+    {
+        var baseline = new ResearchRunService(settings);
+        Run run = (await baseline.PlanAsync(BuildResolvedProfile(), "lab")).Data!;
+
+        await OverlapUpdates(
+            (service, token) => service.AddConfirmationAsync(run.RunId, "start", cancellationToken: token),
+            (service, token) => service.AddConfirmationAsync(run.RunId, "destroy", cancellationToken: token));
+
+        var loaded = await baseline.GetAsync(run.RunId);
+        CollectionAssert.AreEquivalent(new[] { "start", "destroy" }, loaded.Data!.Confirmations.Select(c => c.Key).ToArray());
+    }
+
+    [TestMethod]
+    public async Task ConcurrentStartThenCancelRetainsStartedAndFinishedTimes()
+    {
+        var baseline = new ResearchRunService(settings);
+        Run run = (await baseline.PlanAsync(BuildResolvedProfile(), "lab")).Data!;
+        await baseline.AddConfirmationAsync(run.RunId, "start");
+        await baseline.AddConfirmationAsync(run.RunId, "destroy");
+
+        await OverlapUpdates(
+            (service, token) => service.StartAsync(run.RunId, token),
+            (service, token) => service.CancelAsync(run.RunId, "requested", token));
+
+        var loaded = (await baseline.GetAsync(run.RunId)).Data!;
+        Assert.AreEqual(RunState.Cancelled, loaded.State);
+        Assert.IsNotNull(loaded.StartedAtUtc);
+        Assert.IsNotNull(loaded.FinishedAtUtc);
+        Assert.AreEqual("requested", loaded.TerminalReason);
+    }
+
+    [TestMethod]
+    public async Task ConcurrentRunningStepOutcomesBothPersist()
+    {
+        var baseline = new ResearchRunService(settings);
+        Run run = (await baseline.PlanAsync(BuildResolvedProfile(), "lab")).Data!;
+        await baseline.AddConfirmationAsync(run.RunId, "start");
+        await baseline.AddConfirmationAsync(run.RunId, "destroy");
+        Assert.IsTrue((await baseline.StartAsync(run.RunId)).Success);
+
+        await OverlapUpdates(
+            (service, token) => service.RecordStepAsync(run.RunId, new("overlap-a", RunStepState.Succeeded), token),
+            (service, token) => service.RecordStepAsync(run.RunId, new("overlap-b", RunStepState.Succeeded), token));
+
+        var loaded = (await baseline.GetAsync(run.RunId)).Data!;
+        CollectionAssert.AreEquivalent(new[] { "overlap-a", "overlap-b" }, loaded.Steps
+            .Where(step => step.State == RunStepState.Succeeded).Select(step => step.StepId).ToArray());
+    }
+
+    [TestMethod]
+    public async Task RunTransaction_TimeoutCancellationAndWriteFailureDoNotLeakLease()
+    {
+        var baseline = new ResearchRunService(settings);
+        Run run = (await baseline.PlanAsync(BuildResolvedProfile(), "lab")).Data!;
+        var reachedWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var failing = new ResearchRunService(settings, ResearchPathProbe.Instance, async (_, _, token) =>
+        {
+            reachedWrite.TrySetResult();
+            await release.Task.WaitAsync(token);
+            throw new InvalidOperationException("write failure");
+        });
+        var immediate = new ResearchRunService(settings, ResearchPathProbe.Instance, mutationTimeout: TimeSpan.Zero);
+
+        var first = failing.AddConfirmationAsync(run.RunId, "start", cancellationToken: budget.Token);
+        try
+        {
+            await reachedWrite.Task.WaitAsync(budget.Token);
+            var timeout = await immediate.AddConfirmationAsync(run.RunId, "destroy", cancellationToken: budget.Token);
+            Assert.IsFalse(timeout.Success);
+            StringAssert.Contains(timeout.Error, "run.transaction.timeout");
+
+            using var waiting = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
+            var cancelled = baseline.AddConfirmationAsync(run.RunId, "destroy", cancellationToken: waiting.Token);
+            waiting.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => cancelled);
+
+            Run other = (await baseline.PlanAsync(BuildResolvedProfile(), "lab")).Data!;
+            Assert.IsTrue((await immediate.AddConfirmationAsync(other.RunId, "start")).Success);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => first);
+        }
+
+        Assert.IsTrue((await immediate.AddConfirmationAsync(run.RunId, "destroy")).Success);
+        Assert.AreEqual("destroy", (await baseline.GetAsync(run.RunId)).Data!.Confirmations.Single().Key);
+    }
+
+    private async Task OverlapUpdates(
+        Func<ResearchRunService, CancellationToken, Task<ApiResponse<Run>>> first,
+        Func<ResearchRunService, CancellationToken, Task<ApiResponse<Run>>> second)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var reachedWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstService = new ResearchRunService(settings, ResearchPathProbe.Instance, async (stream, value, token) =>
+        {
+            reachedWrite.TrySetResult();
+            await publish.Task.WaitAsync(token);
+            await JsonSerializer.SerializeAsync(stream, value, RunJsonContext.Default.Run, token);
+        });
+        Task<ApiResponse<Run>> a = first(firstService, budget.Token);
+        Task<ApiResponse<Run>> b;
+        try
+        {
+            await reachedWrite.Task.WaitAsync(budget.Token);
+            b = second(new ResearchRunService(settings), budget.Token);
+            // An unprotected second mutation can publish while the first writer is paused.
+            await Task.WhenAny(b, Task.Delay(TimeSpan.FromMilliseconds(250), budget.Token));
+        }
+        finally
+        {
+            publish.TrySetResult();
+            await a;
+        }
+        foreach (ApiResponse<Run> result in await Task.WhenAll(a, b))
+            Assert.IsTrue(result.Success, result.Error);
     }
 
     [TestMethod]

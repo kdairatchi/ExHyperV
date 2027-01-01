@@ -31,6 +31,9 @@ internal static class HyperVEnvironmentInspector
             () => FeatureFlight.Run(HyperVFeatureInstaller.GetEnableBlockReasonAsync)).ConfigureAwait(false);
     }
 
+    internal static Task<HyperVEnvironmentStatus> GetFreshAsync(Func<Task<bool?>> hypervisor) =>
+        GetAsync(new WindowsBackend(hypervisor, requireFresh: true), DefaultTimeout);
+
     internal static async Task<HyperVEnvironmentStatus> CheckEnableSupportAsync(
         HyperVEnvironmentStatus status, Func<Task<string?>> probe)
     {
@@ -247,7 +250,7 @@ internal static class HyperVEnvironmentInspector
     {
         private readonly object _gate = new();
         private Task<T>? _pending;
-        internal Task<T> Run(Func<Task<T>> read)
+        internal Task<T> Run(Func<Task<T>> read, bool requireFresh = false)
         {
             lock (_gate)
             {
@@ -257,16 +260,20 @@ internal static class HyperVEnvironmentInspector
                     _ = _pending.ContinueWith(completed => _ = completed.Exception,
                         CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 }
+                else if (requireFresh)
+                {
+                    throw new InvalidOperationException("A previous Hyper-V measurement is still pending.");
+                }
                 return _pending;
             }
         }
     }
 
-    private sealed class WindowsBackend(Func<Task<bool?>> hypervisor) : IBackend
+    private sealed class WindowsBackend(Func<Task<bool?>> hypervisor, bool requireFresh = false) : IBackend
     {
-        public Task<bool?> ReadHypervisorAsync() => HypervisorFlight.Run(hypervisor);
-        public Task<VmmsServiceInfo?> ReadVmmsAsync() => VmmsFlight.Run(() => Task.FromResult(ReadVmms()));
-        public Task<bool> ReadWmiAsync() => WmiFlight.Run(() => Task.FromResult(ReadWmi()));
+        public Task<bool?> ReadHypervisorAsync() => HypervisorFlight.Run(hypervisor, requireFresh);
+        public Task<VmmsServiceInfo?> ReadVmmsAsync() => VmmsFlight.Run(() => Task.FromResult(ReadVmms()), requireFresh);
+        public Task<bool> ReadWmiAsync() => WmiFlight.Run(() => Task.FromResult(ReadWmi()), requireFresh);
 
         private static ManagementScope Connect(string path)
         {

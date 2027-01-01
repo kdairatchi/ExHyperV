@@ -21,6 +21,8 @@ public sealed class ResearchRunService : IResearchRunService
 
     private readonly ResearchSettings settings;
     private readonly IResearchPathProbe pathProbe;
+    private readonly Func<Stream, Run, CancellationToken, Task> serialize;
+    private readonly TimeSpan mutationTimeout;
 
     /// <summary>Create a service rooted at <see cref="ResearchSettings.Default"/>.</summary>
     public ResearchRunService() : this(ResearchSettings.Default) { }
@@ -29,9 +31,15 @@ public sealed class ResearchRunService : IResearchRunService
     public ResearchRunService(ResearchSettings settings)
         : this(settings, ResearchPathProbe.Instance) { }
 
-    internal ResearchRunService(ResearchSettings settings, IResearchPathProbe pathProbe)
+    internal ResearchRunService(ResearchSettings settings, IResearchPathProbe pathProbe,
+        Func<Stream, Run, CancellationToken, Task>? serialize = null, TimeSpan? mutationTimeout = null)
     {
         this.pathProbe = pathProbe;
+        this.mutationTimeout = mutationTimeout ?? ResearchRunTransaction.DefaultTimeout;
+        if (this.mutationTimeout < TimeSpan.Zero || this.mutationTimeout.TotalMilliseconds > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(mutationTimeout));
+        this.serialize = serialize ?? ((stream, run, token) =>
+            JsonSerializer.SerializeAsync(stream, run, RunJsonContext.Default.Run, token));
         ArgumentNullException.ThrowIfNull(settings);
         this.settings = settings;
     }
@@ -84,7 +92,8 @@ public sealed class ResearchRunService : IResearchRunService
                 (attributes & FileAttributes.Directory) != 0)
                 return ApiResponse<Run>.Fail($"run.notFound: no manifest for runId '{resolved.Data.CanonicalId}'.",
                     kind: ApiErrorKind.NotFound);
-            await using FileStream stream = File.OpenRead(manifestPath);
+            await using FileStream stream = new(manifestPath, FileMode.Open, FileAccess.Read,
+                FileShare.Read | FileShare.Delete);
             Run? run = await JsonSerializer.DeserializeAsync(stream, RunJsonContext.Default.Run, cancellationToken).ConfigureAwait(false);
             if (run is null)
                 return ApiResponse<Run>.Fail($"run.manifest.null: manifest for '{resolved.Data.CanonicalId}' deserialised to null.",
@@ -336,7 +345,17 @@ public sealed class ResearchRunService : IResearchRunService
 
     private async Task<ApiResponse<Run>> TransformAsync(string runId, Func<Run, ApiResponse<Run>> transform, CancellationToken cancellationToken)
     {
-        ApiResponse<Run> loaded = await GetAsync(runId, cancellationToken).ConfigureAwait(false);
+        ApiResponse<ResolvedResearchPath> resolved = ResearchIdentity.ResolveRun(settings, runId);
+        if (!resolved.Success || resolved.Data is null) return ApiResponse<Run>.FromFailure(resolved);
+
+        using ResearchRunTransaction? transaction = await ResearchRunTransaction.AcquireAsync(
+            resolved.Data.OwnedFolder, mutationTimeout, cancellationToken).ConfigureAwait(false);
+        if (transaction is null)
+            return ApiResponse<Run>.Fail("run.transaction.timeout: another update to this run is still active.",
+                kind: ApiErrorKind.OperationFailed)
+                .WithDiagnostic(CoreErrorCode.OperationTimedOut);
+
+        ApiResponse<Run> loaded = await GetAsync(resolved.Data.CanonicalId, cancellationToken).ConfigureAwait(false);
         if (!loaded.Success || loaded.Data is null) return loaded;
 
         ApiResponse<Run> transformed = transform(loaded.Data);
@@ -354,15 +373,11 @@ public sealed class ResearchRunService : IResearchRunService
         try
         {
             string manifestPath = Path.Combine(resolved.Data.OwnedFolder, ManifestFileName);
-            ResearchPathProbe.Inspect(pathProbe, manifestPath);
-            Directory.CreateDirectory(resolved.Data.OwnedFolder);
-            await using (FileStream stream = File.Create(manifestPath))
-            {
-                await JsonSerializer.SerializeAsync(stream, run, RunJsonContext.Default.Run, cancellationToken).ConfigureAwait(false);
-            }
+            await AtomicResearchManifest.PublishAsync(manifestPath, run, pathProbe, serialize, cancellationToken)
+                .ConfigureAwait(false);
             return ApiResponse<Run>.Ok(run);
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is IOException or JsonException or NotSupportedException)
         {
             return ApiResponse<Run>.Fail($"run.manifest.writeFailed: {ex.Message}",
                 kind: ApiErrorKind.OperationFailed, exception: ex);

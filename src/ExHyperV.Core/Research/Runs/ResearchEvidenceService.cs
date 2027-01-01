@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,6 +17,7 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
     private readonly IResearchEvidenceVerifier verifier;
     private readonly ResearchSettings settings;
     private readonly IResearchPathProbe pathProbe;
+    private readonly TimeSpan transactionTimeout;
 
     /// <summary>Wires the evidence service to its persistence, writer, verifier, and settings.</summary>
     public ResearchEvidenceService(
@@ -24,7 +26,7 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
         IResearchEvidenceBundleWriter writer,
         IResearchEvidenceVerifier verifier,
         ResearchSettings settings)
-        : this(runs, completions, writer, verifier, settings, ResearchPathProbe.Instance) { }
+        : this(runs, completions, writer, verifier, settings, ResearchPathProbe.Instance, ResearchRunTransaction.DefaultTimeout) { }
 
     internal ResearchEvidenceService(
         IResearchRunService runs,
@@ -33,6 +35,16 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
         IResearchEvidenceVerifier verifier,
         ResearchSettings settings,
         IResearchPathProbe pathProbe)
+        : this(runs, completions, writer, verifier, settings, pathProbe, ResearchRunTransaction.DefaultTimeout) { }
+
+    internal ResearchEvidenceService(
+        IResearchRunService runs,
+        IResearchCompletionStore completions,
+        IResearchEvidenceBundleWriter writer,
+        IResearchEvidenceVerifier verifier,
+        ResearchSettings settings,
+        IResearchPathProbe pathProbe,
+        TimeSpan transactionTimeout)
     {
         this.pathProbe = pathProbe;
         ArgumentNullException.ThrowIfNull(runs);
@@ -45,6 +57,7 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
         this.writer = writer;
         this.verifier = verifier;
         this.settings = settings;
+        this.transactionTimeout = transactionTimeout;
     }
 
     /// <inheritdoc />
@@ -54,6 +67,13 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
         if (!resolvedId.Success || resolvedId.Data is null)
             return ApiResponse<FinalizationReceipt>.Fail(resolvedId.Error!, kind: resolvedId.ErrorKind, exception: resolvedId.Exception);
         runId = resolvedId.Data.CanonicalId;
+
+        using ResearchRunTransaction? transaction = await ResearchRunTransaction.AcquireAsync(
+            resolvedId.Data.OwnedFolder, transactionTimeout, cancellationToken).ConfigureAwait(false);
+        if (transaction is null)
+            return ApiResponse<FinalizationReceipt>.Fail("evidence.finalize.timeout: another operation on the run is still active.",
+                kind: ApiErrorKind.OperationFailed)
+                .WithDiagnostic(CoreErrorCode.OperationTimedOut);
 
         // Authoritative run state from persisted store.
         ApiResponse<Run> runLoad = await runs.GetAsync(runId, cancellationToken).ConfigureAwait(false);
@@ -79,7 +99,14 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
         // Pre-check commit marker so we can report alreadyFinalized distinctly
         // from any downstream writer failure.
         string manifestSha256Path = Path.Combine(bundleRoot, ResearchEvidenceBundleWriter.ManifestSha256FileName);
-        if (File.Exists(manifestSha256Path))
+        var inventory = new SafeBundleInventory(bundleRoot, cancellationToken, pathProbe);
+        bool alreadyCommitted;
+        try { alreadyCommitted = inventory.IsFile(manifestSha256Path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return UnsafeBundle(ex);
+        }
+        if (alreadyCommitted)
             return ApiResponse<FinalizationReceipt>.Fail(
                 $"evidence.finalize.alreadyFinalized: bundle for run '{runId}' is already committed. Re-finalization is refused to protect the committed manifest.",
                 kind: ApiErrorKind.Conflict);
@@ -109,28 +136,38 @@ public sealed class ResearchEvidenceService : IResearchEvidenceService
             return ApiResponse<FinalizationReceipt>.Fail(writeResult.Error!, kind: writeResult.ErrorKind);
 
         // Count artifacts committed and hash the manifest.sha256 for the receipt.
-        int artifactCount = 0;
-        foreach (AdapterRunRecord r in authoritative.AdapterRecords)
+        try
         {
-            string adapterDir = Path.Combine(bundleRoot, "artifacts", r.AdapterId);
-            if (!Directory.Exists(adapterDir)) continue;
-            foreach (string _ in Directory.EnumerateFiles(adapterDir, "*", SearchOption.AllDirectories)) artifactCount++;
-        }
+            var files = inventory.ReadFiles();
+            int artifactCount = 0;
+            foreach (AdapterRunRecord record in authoritative.AdapterRecords)
+            {
+                string adapterPrefix = SafeBundleInventory.AdapterPrefix(bundleRoot, record.AdapterId);
+                artifactCount += files.Count(path => SafeBundleInventory.IsUnder(path, adapterPrefix));
+            }
 
-        string manifestHash;
-        await using (FileStream fs = new(manifestSha256Path, FileMode.Open, FileAccess.Read, FileShare.Read))
-        {
+            inventory.RequireFile(manifestSha256Path);
+            await using FileStream fs = new(manifestSha256Path, FileMode.Open, FileAccess.Read, FileShare.Read);
             byte[] bytes = await SHA256.HashDataAsync(fs, cancellationToken).ConfigureAwait(false);
-            manifestHash = Convert.ToHexString(bytes).ToLowerInvariant();
+            return ApiResponse<FinalizationReceipt>.Ok(new FinalizationReceipt(
+                RunId: runId,
+                FinalState: run.State,
+                ManifestSha256: Convert.ToHexString(bytes).ToLowerInvariant(),
+                ArtifactCount: artifactCount,
+                WrittenAtUtc: DateTime.UtcNow));
         }
-
-        return ApiResponse<FinalizationReceipt>.Ok(new FinalizationReceipt(
-            RunId: runId,
-            FinalState: run.State,
-            ManifestSha256: manifestHash,
-            ArtifactCount: artifactCount,
-            WrittenAtUtc: DateTime.UtcNow));
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return UnsafeBundle(ex);
+        }
     }
+
+    private static ApiResponse<FinalizationReceipt> UnsafeBundle(Exception ex) =>
+        ApiResponse<FinalizationReceipt>.Fail(
+            ReparsePointSafety.IsReparseRejection(ex)
+                ? $"{SafeBundleInventory.UnsafeLinkCode}: could not safely inspect the evidence bundle."
+                : "evidence.bundle.accessDenied: could not safely inspect the evidence bundle.",
+            kind: ApiErrorKind.AccessDenied, exception: ex);
 
     /// <inheritdoc />
     public Task<ApiResponse<BundleVerificationResult>> VerifyAsync(string runId, CancellationToken cancellationToken = default)

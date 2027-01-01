@@ -123,6 +123,9 @@ namespace ExHyperV.Services
         public static Task<HyperVEnvironmentStatus> GetHyperVDiagnosticsAsync()
             => HyperVEnvironmentInspector.GetAsync(IsHypervisorActiveAsync);
 
+        internal static Task<HyperVEnvironmentStatus> GetFreshDiagnosticsAsync()
+            => HyperVEnvironmentInspector.GetFreshAsync(IsHypervisorActiveAsync);
+
         /// <summary>读取 Hyper-V 环境是否就绪、是否查到 VMMS 及首个问题说明。</summary>
         /// <returns>IsReady 表示三项均通过；IsInstalled 只在本次确认 VMMS 存在时为 true，未检查、查询失败和不存在均为 false。StatusText 只报告首个问题，正常就绪时为空。</returns>
         /// <remarks>需要区分未检查、查询失败与服务不存在时，使用 GetHyperVDiagnosticsAsync。</remarks>

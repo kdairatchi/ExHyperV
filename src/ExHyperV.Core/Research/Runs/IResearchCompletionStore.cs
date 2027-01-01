@@ -17,8 +17,9 @@ namespace ExHyperV.Research;
 public interface IResearchCompletionStore
 {
     /// <summary>
-    /// Persist the completion record for a run. Atomic: writes through a
-    /// <c>*.writing</c> sidecar before the final rename.
+    /// Publish the first completion record for a run using a same-directory
+    /// <c>*.writing</c> staging file. A published completion or committed
+    /// evidence already present produces a conflict.
     /// </summary>
     Task<ApiResponse> SaveAsync(string runId, ResearchRunCompletion completion, CancellationToken cancellationToken = default);
 

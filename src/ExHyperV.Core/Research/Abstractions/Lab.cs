@@ -52,6 +52,7 @@ namespace ExHyperV.Research;
 /// "reproduction performed after restore to checkpoint X".
 /// </param>
 /// <param name="Resources">Physical resource identities captured during provisioning.</param>
+/// <param name="DiskGiB">Disk requirement pinned at planning time for host preflight.</param>
 public sealed record Lab(
     string LabId,
     string? DisplayName,
@@ -69,7 +70,8 @@ public sealed record Lab(
     DateTime CreatedAtUtc,
     DateTime LastTransitionAtUtc,
     Guid? RestoredFromCheckpointId = null,
-    LabResourceBinding? Resources = null);
+    LabResourceBinding? Resources = null,
+    int? DiskGiB = null);
 
 /// <summary>The created Hyper-V VM GUID and the differencing disk's host file identity.</summary>
 public sealed record LabResourceBinding(Guid VmId, string DiskIdentity);

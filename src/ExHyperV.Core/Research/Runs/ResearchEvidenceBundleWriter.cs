@@ -27,7 +27,24 @@ public sealed class ResearchEvidenceBundleWriter : IResearchEvidenceBundleWriter
     /// <summary>Suffix appended during writes; a <c>.writing</c> file is a crashed write.</summary>
     public const string WritingSuffix = ".writing";
 
-    private const string ArtifactsSubdir = "artifacts";
+    private sealed record ArtifactStamp(long Length, DateTime LastWriteTimeUtc);
+    private sealed record ArtifactDigest(string Sha256, ArtifactStamp Stamp);
+    private sealed class ArtifactChangedException(string path) : IOException("An artifact changed during finalization.")
+    {
+        internal string ArtifactPath { get; } = path;
+    }
+
+    private readonly Func<string, IEnumerable<string>>? enumerate;
+    private readonly Func<string, Stream> openFile;
+
+    /// <summary>Creates a writer using the host filesystem.</summary>
+    public ResearchEvidenceBundleWriter() : this(null) { }
+
+    internal ResearchEvidenceBundleWriter(Func<string, IEnumerable<string>>? enumerate, Func<string, Stream>? openFile = null)
+    {
+        this.enumerate = enumerate;
+        this.openFile = openFile ?? (path => new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read));
+    }
 
     /// <inheritdoc />
     public async Task<ApiResponse> FinalizeAsync(
@@ -40,51 +57,35 @@ public sealed class ResearchEvidenceBundleWriter : IResearchEvidenceBundleWriter
                 "bundle.writer.bundleRoot.required: bundleRoot must be a non-empty path.",
                 kind: ApiErrorKind.InvalidArgument);
         ArgumentNullException.ThrowIfNull(completion);
-        if (!Directory.Exists(bundleRoot))
-            return ApiResponse.Fail(
-                $"bundle.writer.bundleRoot.notFound: '{bundleRoot}' does not exist.",
-                kind: ApiErrorKind.NotFound);
-
+        bundleRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(bundleRoot));
         string manifestSha256Path = Path.Combine(bundleRoot, ManifestSha256FileName);
-        if (File.Exists(manifestSha256Path))
-            return ApiResponse.Fail(
-                $"bundle.writer.alreadyCommitted: '{manifestSha256Path}' exists; bundles are immutable. Use a new runId for a re-run.",
-                kind: ApiErrorKind.Conflict);
-
-        // Scan for any left-over .writing files from an earlier crashed attempt.
-        foreach (string stray in Directory.EnumerateFiles(bundleRoot, "*" + WritingSuffix, SearchOption.AllDirectories))
-        {
-            try { File.Delete(stray); } catch { /* best-effort cleanup */ }
-        }
-
-        // Refuse to commit when the artifacts subtree contains any reparse
-        // point (junction / symlink). A linked directory can hash content
-        // that lives outside the bundle, or trick post-hoc verification by
-        // retargeting. See GLOSSARY.md — Evidence integrity.
-        string artifactsSubtree = Path.Combine(bundleRoot, ArtifactsSubdir);
-        if (Directory.Exists(artifactsSubtree))
-        {
-            foreach (string path in EnumeratePathsUnder(artifactsSubtree))
-            {
-                if (HasReparsePoint(path))
-                    return ApiResponse.Fail(
-                        $"bundle.writer.artifact.unsafeLink: '{Path.GetRelativePath(bundleRoot, path).Replace('\\', '/')}' is a reparse point (junction or symlink). Reparse points are refused inside the artifacts subtree.",
-                        kind: ApiErrorKind.InvalidArgument);
-            }
-        }
-
+        var inventory = new SafeBundleInventory(bundleRoot, cancellationToken, enumerate: enumerate);
         List<string> filesThisCallCreated = [];
         try
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            if (inventory.Inspect(bundleRoot) is not FileAttributes attrs || (attrs & FileAttributes.Directory) == 0)
+                return ApiResponse.Fail(
+                    $"bundle.writer.bundleRoot.notFound: '{bundleRoot}' does not exist.",
+                    kind: ApiErrorKind.NotFound);
+            if (inventory.IsFile(manifestSha256Path))
+                return ApiResponse.Fail(
+                    $"bundle.writer.alreadyCommitted: '{manifestSha256Path}' exists; bundles are immutable. Use a new runId for a re-run.",
+                    kind: ApiErrorKind.Conflict);
 
-            // Build evidence-manifest.json from the completion and the artifacts on disk.
-            ApiResponse<EvidenceManifest> manifestResult = await BuildEvidenceManifestAsync(bundleRoot, completion, cancellationToken).ConfigureAwait(false);
-            if (!manifestResult.Success)
-                return ApiResponse.Fail(manifestResult.Error!, kind: manifestResult.ErrorKind);
+            List<string> files = inventory.ReadFiles();
+            foreach (string stray in files.Where(SafeBundleInventory.IsWriting))
+            {
+                inventory.RequireFile(stray);
+                try { File.Delete(stray); } catch (IOException) { /* best-effort cleanup */ }
+                catch (UnauthorizedAccessException) { /* best-effort cleanup */ }
+            }
+
+            Dictionary<string, ArtifactDigest> digests = new(StringComparer.Ordinal);
+            EvidenceManifest evidenceManifest = await BuildEvidenceManifestAsync(
+                bundleRoot, completion, inventory, files, digests, cancellationToken).ConfigureAwait(false);
 
             // Validate artifact paths before writing anything — path escapes are refused.
-            foreach (EvidenceAdapterRecord adapter in manifestResult.Data!.Adapters)
+            foreach (EvidenceAdapterRecord adapter in evidenceManifest.Adapters)
             {
                 foreach (EvidenceArtifactRecord art in adapter.Artifacts)
                 {
@@ -100,13 +101,16 @@ public sealed class ResearchEvidenceBundleWriter : IResearchEvidenceBundleWriter
             string evidenceManifestPath = Path.Combine(bundleRoot, EvidenceManifestFileName);
             string redactionPath = Path.Combine(bundleRoot, RedactionFileName);
 
-            await WriteJsonAtomicAsync(evidenceManifestPath, manifestResult.Data,
-                EvidenceJsonContext.Default.EvidenceManifest, filesThisCallCreated, cancellationToken).ConfigureAwait(false);
+            await WriteJsonAtomicAsync(evidenceManifestPath, evidenceManifest,
+                EvidenceJsonContext.Default.EvidenceManifest, inventory, filesThisCallCreated, cancellationToken).ConfigureAwait(false);
             await WriteJsonAtomicAsync(redactionPath, redaction,
-                EvidenceJsonContext.Default.RedactionRecord, filesThisCallCreated, cancellationToken).ConfigureAwait(false);
+                EvidenceJsonContext.Default.RedactionRecord, inventory, filesThisCallCreated, cancellationToken).ConfigureAwait(false);
 
             // Compute manifest.sha256 LAST — over everything except itself and the .writing file.
-            await WriteManifestSha256Async(bundleRoot, manifestSha256Path, filesThisCallCreated, cancellationToken).ConfigureAwait(false);
+            string[] adapterPrefixes = completion.AdapterRecords
+                .Select(record => SafeBundleInventory.AdapterPrefix(bundleRoot, record.AdapterId)).ToArray();
+            await WriteManifestSha256Async(bundleRoot, manifestSha256Path, inventory,
+                digests, adapterPrefixes, filesThisCallCreated, cancellationToken).ConfigureAwait(false);
 
             // Successful commit: no rollback needed.
             filesThisCallCreated.Clear();
@@ -114,21 +118,38 @@ public sealed class ResearchEvidenceBundleWriter : IResearchEvidenceBundleWriter
         }
         catch (OperationCanceledException)
         {
-            RollbackFiles(filesThisCallCreated);
+            RollbackFiles(bundleRoot, filesThisCallCreated);
             throw;
+        }
+        catch (ArtifactChangedException ex)
+        {
+            RollbackFiles(bundleRoot, filesThisCallCreated);
+            return ApiResponse.Fail(
+                $"bundle.artifact.mutatedDuringCommit: '{Path.GetRelativePath(bundleRoot, ex.ArtifactPath)}' changed during finalization.",
+                kind: ApiErrorKind.Conflict, exception: ex);
+        }
+        catch (IOException ex) when (ReparsePointSafety.IsReparseRejection(ex))
+        {
+            RollbackFiles(bundleRoot, filesThisCallCreated);
+            return ApiResponse.Fail(
+                $"{SafeBundleInventory.UnsafeLinkCode}: {ex.Message} (bundle.writer.artifact.unsafeLink)",
+                kind: ApiErrorKind.InvalidArgument, exception: ex);
         }
         catch (Exception ex)
         {
-            RollbackFiles(filesThisCallCreated);
+            RollbackFiles(bundleRoot, filesThisCallCreated);
             return ApiResponse.Fail(
                 $"bundle.writer.finalize.failed: {ex.GetType().Name}: {ex.Message}",
                 kind: ApiErrorKind.OperationFailed, exception: ex);
         }
     }
 
-    private static async Task<ApiResponse<EvidenceManifest>> BuildEvidenceManifestAsync(
+    private async Task<EvidenceManifest> BuildEvidenceManifestAsync(
         string bundleRoot,
         ResearchRunCompletion completion,
+        SafeBundleInventory inventory,
+        IReadOnlyList<string> files,
+        Dictionary<string, ArtifactDigest> digests,
         CancellationToken cancellationToken)
     {
         List<EvidenceAdapterRecord> adapters = [];
@@ -149,33 +170,36 @@ public sealed class ResearchEvidenceBundleWriter : IResearchEvidenceBundleWriter
 
             // Rehash on-disk artifacts. The adapter's own report may be stale
             // if the sanitise phase replaced them — trust the disk.
-            string adapterDir = Path.Combine(bundleRoot, ArtifactsSubdir, record.AdapterId);
+            string adapterPrefix = SafeBundleInventory.AdapterPrefix(bundleRoot, record.AdapterId);
             List<EvidenceArtifactRecord> artifacts = [];
-            if (Directory.Exists(adapterDir))
+            foreach (string filePath in files.Where(path => SafeBundleInventory.IsUnder(path, adapterPrefix))
+                         .OrderBy(path => path, StringComparer.Ordinal))
             {
-                foreach (string filePath in Directory.EnumerateFiles(adapterDir, "*", SearchOption.AllDirectories).OrderBy(p => p, StringComparer.Ordinal))
+                if (SafeBundleInventory.IsWriting(filePath)) continue;
+                if (!digests.TryGetValue(filePath, out ArtifactDigest? digest))
                 {
-                    if (filePath.EndsWith(WritingSuffix, StringComparison.Ordinal)) continue;
-                    cancellationToken.ThrowIfCancellationRequested();
-
-                    string relative = Path.GetRelativePath(bundleRoot, filePath).Replace('\\', '/');
-                    FileInfo info = new(filePath);
+                    ArtifactStamp stamp = ReadArtifactStamp(filePath, inventory);
                     string sha = await HashFileAsync(filePath, cancellationToken).ConfigureAwait(false);
-
-                    // Prefer the adapter's reported ContentType/CollectedAtUtc if available,
-                    // otherwise fall back to disk-derived values.
-                    CollectedArtifact? reported = FindReportedArtifact(record, relative);
-                    artifacts.Add(new EvidenceArtifactRecord
-                    {
-                        RelativePath = relative,
-                        Sha256 = sha,
-                        SizeBytes = info.Length,
-                        CollectedAtUtc = (reported?.CollectedAtUtc ?? new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero))
-                            .UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
-                        ContentType = reported?.ContentType,
-                        FromPhase = FindLastSuccessfulProducingPhase(record) ?? "unknown",
-                    });
+                    digest = new ArtifactDigest(sha, stamp);
+                    RequireUnchangedArtifact(filePath, digest, inventory);
+                    digests.Add(filePath, digest);
                 }
+
+                string relative = Path.GetRelativePath(bundleRoot, filePath).Replace('\\', '/');
+
+                // Prefer the adapter's reported ContentType/CollectedAtUtc if available,
+                // otherwise fall back to disk-derived values.
+                CollectedArtifact? reported = FindReportedArtifact(record, relative);
+                artifacts.Add(new EvidenceArtifactRecord
+                {
+                    RelativePath = relative,
+                    Sha256 = digest.Sha256,
+                    SizeBytes = digest.Stamp.Length,
+                    CollectedAtUtc = (reported?.CollectedAtUtc ?? new DateTimeOffset(digest.Stamp.LastWriteTimeUtc, TimeSpan.Zero))
+                        .UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
+                    ContentType = reported?.ContentType,
+                    FromPhase = FindLastSuccessfulProducingPhase(record) ?? "unknown",
+                });
             }
 
             adapters.Add(new EvidenceAdapterRecord
@@ -189,14 +213,34 @@ public sealed class ResearchEvidenceBundleWriter : IResearchEvidenceBundleWriter
             });
         }
 
-        return ApiResponse<EvidenceManifest>.Ok(new EvidenceManifest
+        return new EvidenceManifest
         {
             SchemaVersion = EvidenceManifest.ExpectedSchemaVersion,
             RunId = completion.RunId,
             WrittenAtUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
             FinalState = completion.FinalState,
             Adapters = adapters,
-        });
+        };
+    }
+
+    private static ArtifactStamp ReadArtifactStamp(string path, SafeBundleInventory inventory)
+    {
+        try
+        {
+            inventory.RequireFile(path);
+            var file = new FileInfo(path);
+            return new ArtifactStamp(file.Length, file.LastWriteTimeUtc);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw new ArtifactChangedException(path);
+        }
+    }
+
+    private static void RequireUnchangedArtifact(string path, ArtifactDigest digest, SafeBundleInventory inventory)
+    {
+        if (ReadArtifactStamp(path, inventory) != digest.Stamp)
+            throw new ArtifactChangedException(path);
     }
 
     private static CollectedArtifact? FindReportedArtifact(AdapterRunRecord record, string bundleRelPath)
@@ -266,30 +310,47 @@ public sealed class ResearchEvidenceBundleWriter : IResearchEvidenceBundleWriter
 
     private static async Task WriteJsonAtomicAsync<T>(
         string finalPath, T value, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo,
-        List<string> createdPaths, CancellationToken cancellationToken)
+        SafeBundleInventory inventory, List<string> createdPaths, CancellationToken cancellationToken)
     {
         string writingPath = finalPath + WritingSuffix;
-        await using (FileStream fs = new(writingPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        inventory.Inspect(writingPath);
+        await using (FileStream fs = new(writingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             createdPaths.Add(writingPath);
             await JsonSerializer.SerializeAsync(fs, value, typeInfo, cancellationToken).ConfigureAwait(false);
         }
+        inventory.RequireFile(writingPath);
+        inventory.Inspect(finalPath);
         File.Move(writingPath, finalPath);
         createdPaths.Remove(writingPath);
         createdPaths.Add(finalPath);
     }
 
-    private static async Task WriteManifestSha256Async(
-        string bundleRoot, string manifestSha256Path, List<string> createdPaths, CancellationToken cancellationToken)
+    private async Task WriteManifestSha256Async(
+        string bundleRoot, string manifestSha256Path,
+        SafeBundleInventory inventory, IReadOnlyDictionary<string, ArtifactDigest> digests,
+        IReadOnlyList<string> adapterPrefixes, List<string> createdPaths, CancellationToken cancellationToken)
     {
         List<(string RelPath, string Sha256)> entries = [];
-        foreach (string filePath in Directory.EnumerateFiles(bundleRoot, "*", SearchOption.AllDirectories))
+        HashSet<string> includedArtifacts = new(StringComparer.Ordinal);
+        foreach (string filePath in inventory.ReadFiles())
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (string.Equals(filePath, manifestSha256Path, StringComparison.Ordinal)) continue;
-            if (filePath.EndsWith(WritingSuffix, StringComparison.Ordinal)) continue;
+            if (SafeBundleInventory.IsWriting(filePath)) continue;
             string rel = Path.GetRelativePath(bundleRoot, filePath).Replace('\\', '/');
             if (string.Equals(rel, ManifestSha256FileName, StringComparison.Ordinal)) continue;
+            if (digests.TryGetValue(filePath, out ArtifactDigest? artifact))
+            {
+                RequireUnchangedArtifact(filePath, artifact, inventory);
+                entries.Add((rel, artifact.Sha256));
+                includedArtifacts.Add(filePath);
+                continue;
+            }
+            if (adapterPrefixes.Any(prefix => SafeBundleInventory.IsUnder(filePath, prefix)))
+                throw new ArtifactChangedException(filePath);
+
+            inventory.RequireFile(filePath);
             string sha = await HashFileAsync(filePath, cancellationToken).ConfigureAwait(false);
             entries.Add((rel, sha));
         }
@@ -303,16 +364,38 @@ public sealed class ResearchEvidenceBundleWriter : IResearchEvidenceBundleWriter
         }
 
         string writingPath = manifestSha256Path + WritingSuffix;
-        await File.WriteAllTextAsync(writingPath, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken).ConfigureAwait(false);
-        createdPaths.Add(writingPath);
+        inventory.Inspect(writingPath);
+        await using (FileStream stream = new(writingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            createdPaths.Add(writingPath);
+            await using StreamWriter writer = new(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            await writer.WriteAsync(sb.ToString().AsMemory(), cancellationToken).ConfigureAwait(false);
+        }
+        foreach (var (path, digest) in digests)
+        {
+            if (!includedArtifacts.Contains(path)) throw new ArtifactChangedException(path);
+            RequireUnchangedArtifact(path, digest, inventory);
+        }
+        if (adapterPrefixes.Count > 0)
+        {
+            foreach (string path in inventory.ReadFiles())
+            {
+                if (!SafeBundleInventory.IsWriting(path) && !includedArtifacts.Contains(path) &&
+                    adapterPrefixes.Any(prefix => SafeBundleInventory.IsUnder(path, prefix)))
+                    throw new ArtifactChangedException(path);
+            }
+        }
+
+        inventory.RequireFile(writingPath);
+        inventory.Inspect(manifestSha256Path);
         File.Move(writingPath, manifestSha256Path);
         createdPaths.Remove(writingPath);
         createdPaths.Add(manifestSha256Path);
     }
 
-    private static async Task<string> HashFileAsync(string path, CancellationToken cancellationToken)
+    private async Task<string> HashFileAsync(string path, CancellationToken cancellationToken)
     {
-        await using FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        await using Stream fs = openFile(path);
         byte[] bytes = await SHA256.HashDataAsync(fs, cancellationToken).ConfigureAwait(false);
         return Convert.ToHexString(bytes).ToLowerInvariant();
     }
@@ -329,25 +412,17 @@ public sealed class ResearchEvidenceBundleWriter : IResearchEvidenceBundleWriter
         return true;
     }
 
-    private static bool HasReparsePoint(string path)
+    private static void RollbackFiles(string bundleRoot, IEnumerable<string> paths)
     {
-        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
-        catch { return false; }
-    }
-
-    private static IEnumerable<string> EnumeratePathsUnder(string root)
-    {
-        foreach (string dir in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories))
-            yield return dir;
-        foreach (string file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
-            yield return file;
-    }
-
-    private static void RollbackFiles(IEnumerable<string> paths)
-    {
-        foreach (string p in paths)
+        var inventory = new SafeBundleInventory(bundleRoot, CancellationToken.None);
+        foreach (string path in paths)
         {
-            try { if (File.Exists(p)) File.Delete(p); } catch { /* best-effort */ }
+            try
+            {
+                if (inventory.IsFile(path)) File.Delete(path);
+            }
+            catch (IOException) { /* best-effort */ }
+            catch (UnauthorizedAccessException) { /* best-effort */ }
         }
     }
 }

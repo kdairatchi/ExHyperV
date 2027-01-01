@@ -33,6 +33,7 @@ public sealed class ResearchAdapterRunner : IResearchAdapterRunner
     private readonly IResearchRunService runService;
     private readonly IToolAdapterRegistry registry;
     private readonly IResearchCompletionStore? completionStore;
+    private readonly TimeSpan cancellationCleanupBudget;
 
     /// <summary>Create a runner. Dependencies are DI-friendly.</summary>
     /// <param name="runService">Persists run lifecycle transitions and step outcomes.</param>
@@ -47,12 +48,21 @@ public sealed class ResearchAdapterRunner : IResearchAdapterRunner
         IResearchRunService runService,
         IToolAdapterRegistry registry,
         IResearchCompletionStore? completionStore = null)
+        : this(runService, registry, completionStore, TimeSpan.FromSeconds(30))
+    {
+    }
+
+    internal ResearchAdapterRunner(IResearchRunService runService, IToolAdapterRegistry registry,
+        IResearchCompletionStore? completionStore, TimeSpan cancellationCleanupBudget)
     {
         ArgumentNullException.ThrowIfNull(runService);
         ArgumentNullException.ThrowIfNull(registry);
         this.runService = runService;
         this.registry = registry;
         this.completionStore = completionStore;
+        if (cancellationCleanupBudget <= TimeSpan.Zero || cancellationCleanupBudget.TotalMilliseconds > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(cancellationCleanupBudget));
+        this.cancellationCleanupBudget = cancellationCleanupBudget;
     }
 
     /// <inheritdoc />
@@ -74,9 +84,10 @@ public sealed class ResearchAdapterRunner : IResearchAdapterRunner
                 "adapter.runner.bundleRoot.required: bundleRoot must be a non-empty path.",
                 kind: ApiErrorKind.InvalidArgument);
 
+        cancellationToken.ThrowIfCancellationRequested();
+
         // TimeSpan.Zero: claim or fail immediately — no cancellation token on the
-        // Wait itself so canceled callers still bubble OperationCanceledException
-        // from inside the body rather than TaskCanceledException from WaitAsync.
+        // Wait itself. Request cancellation is checked before starting execution.
         SemaphoreSlim claim = executionClaims.GetOrAdd(runId, static _ => new SemaphoreSlim(1, 1));
         if (!await claim.WaitAsync(TimeSpan.Zero).ConfigureAwait(false))
             return ApiResponse<ResearchRunCompletion>.Fail(
@@ -165,6 +176,8 @@ public sealed class ResearchAdapterRunner : IResearchAdapterRunner
                 $"adapter.runner.profile.mismatchHash: run '{runId}' was planned against resolved profile sha256 '{current.ResolvedProfileSha256}', but caller supplied '{profile.Sha256}'. Re-resolve the profile and plan a new run rather than substituting.",
                 kind: ApiErrorKind.InvalidState);
 
+        cancellationToken.ThrowIfCancellationRequested();
+
         // State-aware: Planned triggers StartAsync (confirmation gate). Running is a
         // caller that already invoked research_run_start separately — skip StartAsync.
         // Any terminal state is a replay attempt — refuse.
@@ -194,172 +207,277 @@ public sealed class ResearchAdapterRunner : IResearchAdapterRunner
         string? firstErrorCode = null;
         string? firstErrorMessage = null;
 
-        foreach (ProfileStep step in profile.Profile.Steps)
+        HashSet<string> touched = new(StringComparer.Ordinal);
+        HashSet<string> cleaned = new(StringComparer.Ordinal);
+        string? cleaningAdapterId = null;
+        Task<ApiResponse>? pendingCleanup = null;
+        ApiResponse<Run> terminal;
+        RunState finalState = RunState.Completed;
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            RunStepOutcome outcome;
+            await ExecuteStepsAsync().ConfigureAwait(false);
 
-            if (stepFailed)
-            {
-                outcome = new RunStepOutcome(step.Id, RunStepState.Skipped);
-                await runService.RecordStepAsync(runId, outcome, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-
-            if (LabLevelTypes.Contains(step.Type))
-            {
-                outcome = new RunStepOutcome(
-                    step.Id, RunStepState.Skipped,
-                    StartedAtUtc: DateTime.UtcNow,
-                    FinishedAtUtc: DateTime.UtcNow,
-                    ErrorCode: "adapter.runner.step.labLevel",
-                    ErrorMessage: $"Step '{step.Id}' type '{step.Type}' is lab-level; the adapter runner does not drive it.");
-                await runService.RecordStepAsync(runId, outcome, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-
-            if (string.Equals(step.Type, "manual", StringComparison.Ordinal))
-            {
-                DateTime now = DateTime.UtcNow;
-                outcome = new RunStepOutcome(step.Id, RunStepState.Succeeded, StartedAtUtc: now, FinishedAtUtc: now);
-                await runService.RecordStepAsync(runId, outcome, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-
-            if (!AdapterMappedTypes.Contains(step.Type))
-            {
-                outcome = new RunStepOutcome(
-                    step.Id, RunStepState.Failed,
-                    StartedAtUtc: DateTime.UtcNow, FinishedAtUtc: DateTime.UtcNow,
-                    ErrorCode: "adapter.runner.step.typeUnknown",
-                    ErrorMessage: $"Step '{step.Id}' has unknown type '{step.Type}'.");
-                await runService.RecordStepAsync(runId, outcome, cancellationToken).ConfigureAwait(false);
-                stepFailed = true;
-                firstErrorCode ??= "adapter.runner.step.typeUnknown";
-                firstErrorMessage ??= outcome.ErrorMessage;
-                continue;
-            }
-
-            // Build the target adapter list for this step.
-            IToolAdapter[] targets = step.Adapter is null
-                ? [.. adaptersById.Values]
-                : [adaptersById[step.Adapter]];
-
-            DateTime stepStart = DateTime.UtcNow;
-            string? stepErrCode = null;
-            string? stepErrMessage = null;
-
-            foreach (IToolAdapter adapter in targets)
+            foreach (IToolAdapter adapter in adaptersById.Values)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                string adapterDir = Path.Combine(bundleRoot, "artifacts", adapter.Metadata.Id);
-                Directory.CreateDirectory(adapterDir);
-
-                (AdapterOutput? output, string? errCode, string? errMessage) =
-                    await InvokePhaseAsync(step.Type, adapter, primaryInput, lastOutputByAdapter, adapterDir, cancellationToken).ConfigureAwait(false);
-
-                phasesByAdapter[adapter.Metadata.Id].Add(new AdapterPhaseRecord(
-                    Phase: step.Type,
-                    StepId: step.Id,
-                    Succeeded: errCode is null,
-                    Output: output,
-                    ErrorCode: errCode,
-                    ErrorMessage: errMessage));
-
-                if (output is not null) lastOutputByAdapter[adapter.Metadata.Id] = output;
-
-                if (errCode is not null && stepErrCode is null)
-                {
-                    stepErrCode = errCode;
-                    stepErrMessage = errMessage;
-                }
+                string adapterId = adapter.Metadata.Id;
+                string adapterDir = Path.Combine(bundleRoot, "artifacts", adapterId);
+                touched.Add(adapterId);
+                cleaningAdapterId = adapterId;
+                pendingCleanup = Task.Run(() => adapter.CleanupAsync(adapterDir, cancellationToken));
+                var cleanup = await ObserveCleanupAsync(pendingCleanup, cancellationToken).ConfigureAwait(false);
+                phasesByAdapter[adapterId].Add(cleanup);
+                cleaned.Add(adapterId);
+                cleaningAdapterId = null;
+                pendingCleanup = null;
             }
 
-            outcome = stepErrCode is null
-                ? new RunStepOutcome(step.Id, RunStepState.Succeeded, StartedAtUtc: stepStart, FinishedAtUtc: DateTime.UtcNow)
-                : new RunStepOutcome(step.Id, RunStepState.Failed,
-                    StartedAtUtc: stepStart,
-                    FinishedAtUtc: DateTime.UtcNow,
-                    ErrorCode: stepErrCode,
-                    ErrorMessage: stepErrMessage);
-            await runService.RecordStepAsync(runId, outcome, cancellationToken).ConfigureAwait(false);
-
-            if (stepErrCode is not null)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (stepFailed)
             {
-                stepFailed = true;
-                firstErrorCode ??= stepErrCode;
-                firstErrorMessage ??= stepErrMessage;
+                finalState = RunState.Errored;
+                terminal = await runService.ErrorAsync(runId, firstErrorCode ?? "adapter.runner.step.failed",
+                    firstErrorMessage ?? "A step failed; see per-step outcomes for detail.", cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                terminal = await runService.CompleteAsync(runId, cancellationToken).ConfigureAwait(false);
             }
         }
-
-        // Cleanup every adapter touched, in forward order. Errors are recorded but
-        // do not escalate — the run has already failed or succeeded by this point.
-        foreach (IToolAdapter adapter in adaptersById.Values)
+        catch (OperationCanceledException cancellation)
         {
-            string adapterDir = Path.Combine(bundleRoot, "artifacts", adapter.Metadata.Id);
+            using var budget = new CancellationTokenSource(cancellationCleanupBudget);
+            CancellationToken cleanupToken = budget.Token;
+            await Task.WhenAll(adaptersById.Values
+                .Where(adapter => touched.Contains(adapter.Metadata.Id) && !cleaned.Contains(adapter.Metadata.Id))
+                .Select(async adapter =>
+                {
+                    string adapterId = adapter.Metadata.Id;
+                    string adapterDir = Path.Combine(bundleRoot, "artifacts", adapterId);
+                    var inFlight = adapterId == cleaningAdapterId ? pendingCleanup : null;
+                    var cleanup = await RecoverCleanupAsync(adapter, adapterDir, inFlight, cleanupToken).ConfigureAwait(false);
+                    phasesByAdapter[adapterId].Add(cleanup);
+                })).ConfigureAwait(false);
+
             try
             {
-                ApiResponse cleanup = await adapter.CleanupAsync(adapterDir, cancellationToken).ConfigureAwait(false);
-                phasesByAdapter[adapter.Metadata.Id].Add(new AdapterPhaseRecord(
-                    Phase: "cleanup",
-                    StepId: null,
-                    Succeeded: cleanup.Success,
-                    Output: null,
-                    ErrorCode: cleanup.Success ? null : "adapter.runner.cleanup.failed",
-                    ErrorMessage: cleanup.Success ? null : cleanup.Error));
+                var cancelled = await runService.CancelAsync(runId, "Execution was cancelled.", CancellationToken.None).ConfigureAwait(false);
+                if (cancelled.Success || (await runService.GetAsync(runId, CancellationToken.None).ConfigureAwait(false)).Data?.State == RunState.Cancelled)
+                {
+                    if (completionStore is not null)
+                    {
+                        var saved = await completionStore.SaveAsync(runId, MakeCompletion(RunState.Cancelled), CancellationToken.None)
+                            .ConfigureAwait(false);
+                        if (!saved.Success) cancellation.Data["ResearchCancellationPersistence"] = saved.Error;
+                    }
+                }
+                else
+                {
+                    cancellation.Data["ResearchCancellationPersistence"] = cancelled.Error;
+                }
             }
-            catch (OperationCanceledException)
+            catch (Exception recoveryError)
             {
-                throw;
+                cancellation.Data["ResearchCancellationPersistence"] = recoveryError;
             }
-            catch (Exception ex)
-            {
-                phasesByAdapter[adapter.Metadata.Id].Add(new AdapterPhaseRecord(
-                    Phase: "cleanup",
-                    StepId: null,
-                    Succeeded: false,
-                    Output: null,
-                    ErrorCode: "adapter.runner.cleanup.threw",
-                    ErrorMessage: $"{ex.GetType().Name}: {ex.Message}"));
-            }
+            throw;
         }
 
-        // Transition the run.
-        RunState finalState;
-        if (stepFailed)
+        if (!terminal.Success)
         {
-            await runService.ErrorAsync(
-                runId,
-                firstErrorCode ?? "adapter.runner.step.failed",
-                firstErrorMessage ?? "A step failed; see per-step outcomes for detail.",
-                cancellationToken).ConfigureAwait(false);
-            finalState = RunState.Errored;
-        }
-        else
-        {
-            await runService.CompleteAsync(runId, cancellationToken).ConfigureAwait(false);
-            finalState = RunState.Completed;
+            // A separate Cancel call can win the terminal transition without
+            // cancelling this request's token. Persist the state it committed.
+            var authoritative = await runService.GetAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            if (authoritative.Data?.State != RunState.Cancelled)
+                return ApiResponse<ResearchRunCompletion>.FromFailure(terminal);
+            finalState = RunState.Cancelled;
         }
 
-        List<AdapterRunRecord> records = [];
-        foreach (IToolAdapter adapter in adaptersById.Values)
-        {
-            records.Add(new AdapterRunRecord(
-                AdapterId: adapter.Metadata.Id,
-                Metadata: adapter.Metadata,
-                PhaseRecords: phasesByAdapter[adapter.Metadata.Id]));
-        }
-
-        ResearchRunCompletion completion = new(runId, finalState, records);
+        ResearchRunCompletion completion = MakeCompletion(finalState);
         if (completionStore is not null)
         {
-            ApiResponse save = await completionStore.SaveAsync(runId, completion, cancellationToken).ConfigureAwait(false);
+            // The terminal transition has committed. A late request cancellation
+            // must not prevent its Completion from reaching the store.
+            ApiResponse save = await completionStore.SaveAsync(runId, completion, CancellationToken.None).ConfigureAwait(false);
             if (!save.Success)
                 return ApiResponse<ResearchRunCompletion>.Fail(
                     $"adapter.runner.completion.saveFailed: {save.Error}",
                     kind: save.ErrorKind);
         }
         return ApiResponse<ResearchRunCompletion>.Ok(completion);
+
+        ResearchRunCompletion MakeCompletion(RunState state) =>
+            new(runId, state, adaptersById.Values.Select(adapter => new AdapterRunRecord(
+                adapter.Metadata.Id, adapter.Metadata, phasesByAdapter[adapter.Metadata.Id])).ToArray());
+
+        async Task ExecuteStepsAsync()
+        {
+            foreach (ProfileStep step in profile.Profile.Steps)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                RunStepOutcome outcome;
+
+                if (stepFailed)
+                {
+                    outcome = new RunStepOutcome(step.Id, RunStepState.Skipped);
+                    await runService.RecordStepAsync(runId, outcome, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (LabLevelTypes.Contains(step.Type))
+                {
+                    outcome = new RunStepOutcome(
+                        step.Id, RunStepState.Skipped,
+                        StartedAtUtc: DateTime.UtcNow,
+                        FinishedAtUtc: DateTime.UtcNow,
+                        ErrorCode: "adapter.runner.step.labLevel",
+                        ErrorMessage: $"Step '{step.Id}' type '{step.Type}' is lab-level; the adapter runner does not drive it.");
+                    await runService.RecordStepAsync(runId, outcome, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (string.Equals(step.Type, "manual", StringComparison.Ordinal))
+                {
+                    DateTime now = DateTime.UtcNow;
+                    outcome = new RunStepOutcome(step.Id, RunStepState.Succeeded, StartedAtUtc: now, FinishedAtUtc: now);
+                    await runService.RecordStepAsync(runId, outcome, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (!AdapterMappedTypes.Contains(step.Type))
+                {
+                    outcome = new RunStepOutcome(
+                        step.Id, RunStepState.Failed,
+                        StartedAtUtc: DateTime.UtcNow, FinishedAtUtc: DateTime.UtcNow,
+                        ErrorCode: "adapter.runner.step.typeUnknown",
+                        ErrorMessage: $"Step '{step.Id}' has unknown type '{step.Type}'.");
+                    await runService.RecordStepAsync(runId, outcome, cancellationToken).ConfigureAwait(false);
+                    stepFailed = true;
+                    firstErrorCode ??= "adapter.runner.step.typeUnknown";
+                    firstErrorMessage ??= outcome.ErrorMessage;
+                    continue;
+                }
+
+                // Build the target adapter list for this step.
+                IToolAdapter[] targets = step.Adapter is null
+                    ? [.. adaptersById.Values]
+                    : [adaptersById[step.Adapter]];
+
+                DateTime stepStart = DateTime.UtcNow;
+                string? stepErrCode = null;
+                string? stepErrMessage = null;
+
+                foreach (IToolAdapter adapter in targets)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string adapterDir = Path.Combine(bundleRoot, "artifacts", adapter.Metadata.Id);
+                    Directory.CreateDirectory(adapterDir);
+
+                    touched.Add(adapter.Metadata.Id);
+                    (AdapterOutput? Output, string? ErrorCode, string? ErrorMessage) phaseResult;
+                    try
+                    {
+                        phaseResult = await InvokePhaseAsync(step.Type, adapter, primaryInput, lastOutputByAdapter,
+                            adapterDir, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        phasesByAdapter[adapter.Metadata.Id].Add(new AdapterPhaseRecord(
+                            step.Type, step.Id, false, null, "adapter.runner.cancelled", "Execution was cancelled."));
+                        throw;
+                    }
+
+                    var (output, errCode, errMessage) = phaseResult;
+
+                    phasesByAdapter[adapter.Metadata.Id].Add(new AdapterPhaseRecord(
+                        Phase: step.Type,
+                        StepId: step.Id,
+                        Succeeded: errCode is null,
+                        Output: output,
+                        ErrorCode: errCode,
+                        ErrorMessage: errMessage));
+
+                    if (output is not null) lastOutputByAdapter[adapter.Metadata.Id] = output;
+
+                    if (errCode is not null && stepErrCode is null)
+                    {
+                        stepErrCode = errCode;
+                        stepErrMessage = errMessage;
+                    }
+                }
+
+                outcome = stepErrCode is null
+                    ? new RunStepOutcome(step.Id, RunStepState.Succeeded, StartedAtUtc: stepStart, FinishedAtUtc: DateTime.UtcNow)
+                    : new RunStepOutcome(step.Id, RunStepState.Failed,
+                        StartedAtUtc: stepStart,
+                        FinishedAtUtc: DateTime.UtcNow,
+                        ErrorCode: stepErrCode,
+                        ErrorMessage: stepErrMessage);
+                await runService.RecordStepAsync(runId, outcome, cancellationToken).ConfigureAwait(false);
+
+                if (stepErrCode is not null)
+                {
+                    stepFailed = true;
+                    firstErrorCode ??= stepErrCode;
+                    firstErrorMessage ??= stepErrMessage;
+                }
+            }
+
+        }
+    }
+
+    private static async Task<AdapterPhaseRecord> RecoverCleanupAsync(
+        IToolAdapter adapter, string adapterDir, Task<ApiResponse>? inFlight, CancellationToken budget)
+    {
+        Task<ApiResponse>? cleanup = inFlight;
+        try
+        {
+            if (cleanup is not null)
+            {
+                try
+                {
+                    return await ObserveCleanupAsync(cleanup, budget).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!budget.IsCancellationRequested)
+                {
+                    // The request cancelled that attempt. Retry under the recovery token.
+                }
+            }
+
+            cleanup = Task.Run(() => adapter.CleanupAsync(adapterDir, budget));
+            return await ObserveCleanupAsync(cleanup, budget).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // A deadline bounds our wait. Non-cooperative adapter work may continue.
+            if (cleanup is not null)
+                _ = cleanup.ContinueWith(task => _ = task.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return budget.IsCancellationRequested
+                ? new AdapterPhaseRecord("cleanup", null, false, null, "adapter.runner.cleanup.timeout",
+                    "Cleanup did not finish within the cancellation budget.")
+                : new AdapterPhaseRecord("cleanup", null, false, null, "adapter.runner.cleanup.cancelled",
+                    "The adapter cancelled cleanup.");
+        }
+    }
+
+    private static async Task<AdapterPhaseRecord> ObserveCleanupAsync(Task<ApiResponse> cleanup, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var result = await cleanup.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return new AdapterPhaseRecord("cleanup", null, result.Success, null,
+                result.Success ? null : "adapter.runner.cleanup.failed", result.Success ? null : result.Error);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new AdapterPhaseRecord("cleanup", null, false, null, "adapter.runner.cleanup.threw",
+                $"{ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     private static async Task<(AdapterOutput? Output, string? ErrorCode, string? ErrorMessage)> InvokePhaseAsync(

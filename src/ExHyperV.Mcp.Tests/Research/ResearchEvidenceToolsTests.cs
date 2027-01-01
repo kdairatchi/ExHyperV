@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -10,6 +11,9 @@ using ExHyperV.Mcp.Hosting;
 using ExHyperV.Mcp.Tools;
 using ExHyperV.Research;
 using ExHyperV.Tools;
+using Microsoft.Extensions.DependencyInjection;
+using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
 
 namespace ExHyperV.Mcp.Tests.Research;
 
@@ -155,6 +159,54 @@ public sealed class ResearchEvidenceToolsTests
         finally
         {
             try { Directory.Delete(workspaceRoot, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    [TestMethod]
+    public async Task RegisteredVerify_UnsafeEntryReturnsStructuredChecksumFailure()
+    {
+        string root = Fakes.TestStorage.CreatePath();
+        try
+        {
+            const string runId = "verify-fixture";
+            var settings = ResearchSettings.Default with
+            {
+                Paths = PathConfig.Default with { Evidence = root },
+            };
+            string bundle = Directory.CreateDirectory(Path.Combine(root, runId)).FullName;
+            // Both paths live under the test-owned temporary root.
+            await File.WriteAllTextAsync(Path.Combine(root, "sibling.txt"), "abc");
+            const string hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            await File.WriteAllTextAsync(Path.Combine(bundle, "manifest.sha256"), $"{hash}  ../sibling.txt");
+
+            await using var services = new ServiceCollection()
+                .AddSingleton(new ResearchEvidenceTools(new ResearchEvidenceService(
+                    new ResearchRunService(settings), new ResearchCompletionStore(settings),
+                    new ResearchEvidenceBundleWriter(), new ResearchEvidenceVerifier(), settings)))
+                .BuildServiceProvider();
+            var options = new McpServerOptions();
+            await using var server = McpServer.Create(new StdioServerTransport(options), options, serviceProvider: services);
+            var launch = McpLaunchOptions.Parse(["--toolsets", "research", "--access", "read", "--loading", "all"]);
+            var tool = ToolRegistry.Create(launch).Single(t => t.ProtocolTool.Name == "research_evidence_verify");
+            var request = new RequestContext<CallToolRequestParams>(server, new JsonRpcRequest { Method = "tools/call" }, new()
+            {
+                Name = tool.ProtocolTool.Name,
+                Arguments = new Dictionary<string, JsonElement> { ["runId"] = JsonSerializer.SerializeToElement(runId) },
+            });
+
+            var result = await tool.InvokeAsync(request);
+
+            Assert.IsFalse(result.IsError == true, result.StructuredContent?.GetRawText());
+            var reply = result.StructuredContent!.Value;
+            Assert.IsTrue(reply.GetProperty("success").GetBoolean());
+            var data = reply.GetProperty("data");
+            Assert.IsFalse(data.GetProperty("checksumVerified").GetBoolean());
+            Assert.AreEqual(0, data.GetProperty("files").GetArrayLength());
+            Assert.AreEqual("bundle.manifest.entryEscape", data.GetProperty("problems")[0].GetProperty("code").GetString());
+        }
+        finally
+        {
+            Fakes.TestStorage.Delete(root);
         }
     }
 

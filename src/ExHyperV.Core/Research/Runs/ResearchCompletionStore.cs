@@ -13,20 +13,25 @@ public sealed class ResearchCompletionStore : IResearchCompletionStore
     /// <summary>File name of the persisted completion record, under the run's evidence root.</summary>
     public const string CompletionFileName = "completion.json";
 
-    private const string WritingSuffix = ".writing";
+    private const string AlreadyPublishedCode = "completion.alreadyPublished";
 
     private readonly ResearchSettings settings;
     private readonly IResearchPathProbe pathProbe;
+    private readonly TimeSpan transactionTimeout;
 
     /// <summary>Creates a store rooted at <paramref name="settings"/>'s configured evidence path.</summary>
     public ResearchCompletionStore(ResearchSettings settings)
-        : this(settings, ResearchPathProbe.Instance) { }
+        : this(settings, ResearchPathProbe.Instance, ResearchRunTransaction.DefaultTimeout) { }
 
     internal ResearchCompletionStore(ResearchSettings settings, IResearchPathProbe pathProbe)
+        : this(settings, pathProbe, ResearchRunTransaction.DefaultTimeout) { }
+
+    internal ResearchCompletionStore(ResearchSettings settings, IResearchPathProbe pathProbe, TimeSpan transactionTimeout)
     {
         this.pathProbe = pathProbe;
         ArgumentNullException.ThrowIfNull(settings);
         this.settings = settings;
+        this.transactionTimeout = transactionTimeout;
     }
 
     /// <inheritdoc />
@@ -46,40 +51,43 @@ public sealed class ResearchCompletionStore : IResearchCompletionStore
                 kind: ApiErrorKind.InvalidArgument);
 
         string dir = resolved.Data.OwnedFolder;
+        using ResearchRunTransaction? transaction = await ResearchRunTransaction.AcquireAsync(
+            dir, transactionTimeout, cancellationToken).ConfigureAwait(false);
+        if (transaction is null)
+            return ApiResponse.Fail("completion.store.save.timeout: another operation on the run is still active.",
+                kind: ApiErrorKind.OperationFailed)
+                .WithDiagnostic(CoreErrorCode.OperationTimedOut);
+
         string finalPath = Path.Combine(dir, CompletionFileName);
-        string writingPath = finalPath + WritingSuffix;
-
+        string marker = Path.Combine(dir, ResearchEvidenceBundleWriter.ManifestSha256FileName);
+        var inventory = new SafeBundleInventory(dir, cancellationToken, pathProbe);
         try
         {
-            ResearchPathProbe.Inspect(pathProbe, finalPath);
-            ResearchPathProbe.Inspect(pathProbe, writingPath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return ApiResponse.Fail("completion.store.accessDenied: could not safely access the completion record.",
-                kind: ApiErrorKind.AccessDenied, exception: ex);
-        }
+            if (inventory.IsFile(finalPath) || inventory.IsFile(marker))
+                return AlreadyPublished();
 
-        try
-        {
-            Directory.CreateDirectory(dir);
-            await using (FileStream fs = new(writingPath, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                await JsonSerializer.SerializeAsync(fs, completion,
-                    CompletionJsonContext.Default.ResearchRunCompletion, cancellationToken).ConfigureAwait(false);
-            }
-            if (File.Exists(finalPath)) File.Delete(finalPath);
-            File.Move(writingPath, finalPath);
+            await AtomicResearchManifest.PublishAsync(finalPath, completion, pathProbe,
+                static (stream, value, token) => JsonSerializer.SerializeAsync(
+                    stream, value, CompletionJsonContext.Default.ResearchRunCompletion, token),
+                cancellationToken, overwrite: false).ConfigureAwait(false);
             return ApiResponse.Ok();
         }
-        catch (Exception ex)
+        catch (IOException ex) when (ReparsePointSafety.IsReparseRejection(ex))
         {
-            try { if (File.Exists(writingPath)) File.Delete(writingPath); } catch { /* best-effort */ }
+            return ApiResponse.Fail($"{SafeBundleInventory.UnsafeLinkCode}: could not safely publish the completion record.",
+                kind: ApiErrorKind.AccessDenied, exception: ex);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
+        {
             return ApiResponse.Fail(
                 $"completion.store.save.failed: {ex.GetType().Name}: {ex.Message}",
                 kind: ApiErrorKind.OperationFailed, exception: ex);
         }
     }
+
+    private static ApiResponse AlreadyPublished() => ApiResponse.Fail(
+        $"{AlreadyPublishedCode}: this run already has a published completion or committed evidence.",
+        kind: ApiErrorKind.Conflict);
 
     /// <inheritdoc />
     public async Task<ApiResponse<ResearchRunCompletion>> GetAsync(string runId, CancellationToken cancellationToken = default)
@@ -92,8 +100,8 @@ public sealed class ResearchCompletionStore : IResearchCompletionStore
         string path = Path.Combine(resolved.Data.OwnedFolder, CompletionFileName);
         try
         {
-            if (ResearchPathProbe.Inspect(pathProbe, path) is not FileAttributes attributes ||
-                (attributes & FileAttributes.Directory) != 0)
+            var inventory = new SafeBundleInventory(resolved.Data.OwnedFolder, cancellationToken, pathProbe);
+            if (!inventory.IsFile(path))
                 return ApiResponse<ResearchRunCompletion>.Fail(
                     $"completion.store.notFound: no completion record for runId '{resolved.Data.CanonicalId}'.",
                     kind: ApiErrorKind.NotFound);
@@ -118,6 +126,12 @@ public sealed class ResearchCompletionStore : IResearchCompletionStore
             return ApiResponse<ResearchRunCompletion>.Fail(
                 $"completion.store.malformed: {ex.Message}",
                 kind: ApiErrorKind.InvalidArgument, exception: ex);
+        }
+        catch (IOException ex) when (ReparsePointSafety.IsReparseRejection(ex))
+        {
+            return ApiResponse<ResearchRunCompletion>.Fail(
+                $"{SafeBundleInventory.UnsafeLinkCode}: could not safely access the completion record.",
+                kind: ApiErrorKind.AccessDenied, exception: ex);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

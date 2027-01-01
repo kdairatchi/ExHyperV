@@ -244,6 +244,163 @@ public sealed class ResearchAdapterRunnerTests
     }
 
     [TestMethod]
+    [DataRow("during step")]
+    [DataRow("between steps")]
+    [DataRow("during cleanup")]
+    public async Task Execute_CancellationAfterStartPersistsTerminalCompletion(string point)
+    {
+        var settings = ResearchSettings.Default with { Paths = PathConfig.Default with { Evidence = bundleRoot } };
+        var runService = new ResearchRunService(settings);
+        var completions = new ResearchCompletionStore(settings);
+        using var cancellation = new CancellationTokenSource();
+        var adapter = new RecordingAdapter("noop")
+        {
+            RunGate = () =>
+            {
+                if (point is "during step" or "between steps") cancellation.Cancel();
+                if (point == "during step") cancellation.Token.ThrowIfCancellationRequested();
+                return Task.CompletedTask;
+            },
+            CleanupGate = token =>
+            {
+                if (point == "during cleanup" && token == cancellation.Token)
+                {
+                    cancellation.Cancel();
+                    token.ThrowIfCancellationRequested();
+                }
+                Assert.IsFalse(token.IsCancellationRequested);
+                return Task.CompletedTask;
+            },
+        };
+        var runner = new ResearchAdapterRunner(runService, new ToolAdapterRegistry([adapter]), completions);
+        ResolvedProfile profile = BuildProfile(tools: ["noop"], steps: [("run", "run", null), ("collect", "collect", null)]);
+        var planned = (await runService.PlanAsync(profile, "lab")).Data!;
+        string owned = Path.Combine(bundleRoot, planned.RunId);
+        var input = new AdapterInput("fixture", new Dictionary<string, string>());
+
+        await Assert.ThrowsAsync<OperationCanceledException>(
+            () => runner.ExecuteAsync(planned.RunId, profile, input, owned, cancellation.Token));
+
+        Run run = (await runService.GetAsync(planned.RunId)).Data!;
+        Assert.AreEqual(RunState.Cancelled, run.State);
+        Assert.IsNotNull(run.StartedAtUtc);
+        Assert.IsNotNull(run.FinishedAtUtc);
+        var saved = await completions.GetAsync(planned.RunId);
+        Assert.IsTrue(saved.Success, saved.Error);
+        Assert.AreEqual(RunState.Cancelled, saved.Data!.FinalState);
+        Assert.IsTrue(saved.Data.AdapterRecords.Single().PhaseRecords.Any(r => r.Phase == "cleanup" && r.Succeeded));
+        Assert.AreEqual(point == "during cleanup" ? 2 : 1, adapter.Calls.Count(n => n == "CleanupAsync"));
+        var retry = await runner.ExecuteAsync(planned.RunId, profile, input, owned, CancellationToken.None);
+        Assert.IsFalse(retry.Success);
+        StringAssert.Contains(retry.Error!, "Cancelled");
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Execute_CleanupBudgetTimeoutStillPersistsCancelledCompletion(bool cancelInCleanup)
+    {
+        var settings = ResearchSettings.Default with { Paths = PathConfig.Default with { Evidence = bundleRoot } };
+        var runService = new ResearchRunService(settings);
+        var completions = new ResearchCompletionStore(settings);
+        using var cancellation = new CancellationTokenSource();
+        var enteredCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new RecordingAdapter("noop")
+        {
+            RunGate = () =>
+            {
+                if (!cancelInCleanup)
+                {
+                    cancellation.Cancel();
+                    cancellation.Token.ThrowIfCancellationRequested();
+                }
+                return Task.CompletedTask;
+            },
+            CleanupGate = _ =>
+            {
+                enteredCleanup.TrySetResult();
+                return releaseCleanup.Task;
+            },
+        };
+        var runner = new ResearchAdapterRunner(runService, new ToolAdapterRegistry([adapter]), completions,
+            TimeSpan.FromMilliseconds(100));
+        ResolvedProfile profile = BuildProfile(tools: ["noop"], steps: [("run", "run", null)]);
+        var planned = (await runService.PlanAsync(profile, "lab")).Data!;
+
+        try
+        {
+            var execution = runner.ExecuteAsync(planned.RunId, profile,
+                new AdapterInput("fixture", new Dictionary<string, string>()), Path.Combine(bundleRoot, planned.RunId), cancellation.Token);
+            await enteredCleanup.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (cancelInCleanup) cancellation.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => execution.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.AreEqual(1, adapter.Calls.Count(n => n == "CleanupAsync"));
+
+            Assert.AreEqual(RunState.Cancelled, (await runService.GetAsync(planned.RunId)).Data!.State);
+            var saved = await completions.GetAsync(planned.RunId);
+            Assert.IsTrue(saved.Success, saved.Error);
+            var cleanup = saved.Data!.AdapterRecords.Single().PhaseRecords.Single(r => r.Phase == "cleanup");
+            Assert.IsFalse(cleanup.Succeeded);
+            Assert.AreEqual("adapter.runner.cleanup.timeout", cleanup.ErrorCode);
+        }
+        finally
+        {
+            releaseCleanup.TrySetResult();
+        }
+    }
+
+    [TestMethod]
+    public async Task Execute_SeparateCancelRequestStillPersistsCancelledCompletion()
+    {
+        var settings = ResearchSettings.Default with { Paths = PathConfig.Default with { Evidence = bundleRoot } };
+        var runService = new ResearchRunService(settings);
+        var completions = new ResearchCompletionStore(settings);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new RecordingAdapter("noop") { RunGate = () => { entered.TrySetResult(); return release.Task; } };
+        var runner = new ResearchAdapterRunner(runService, new ToolAdapterRegistry([adapter]), completions);
+        ResolvedProfile profile = BuildProfile(tools: ["noop"], steps: [("run", "run", null)]);
+        var planned = (await runService.PlanAsync(profile, "lab")).Data!;
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var execution = runner.ExecuteAsync(planned.RunId, profile, new AdapterInput("fixture", new Dictionary<string, string>()),
+            Path.Combine(bundleRoot, planned.RunId), budget.Token);
+        try
+        {
+            await entered.Task.WaitAsync(budget.Token);
+            Assert.IsTrue((await runService.CancelAsync(planned.RunId, "requested", budget.Token)).Success);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        var result = await execution.WaitAsync(budget.Token);
+        Assert.IsTrue(result.Success, result.Error);
+        Assert.AreEqual(RunState.Cancelled, result.Data!.FinalState);
+        Assert.AreEqual(RunState.Cancelled, (await completions.GetAsync(planned.RunId)).Data!.FinalState);
+    }
+
+    [TestMethod]
+    public async Task Execute_CancelledBeforeStartLeavesPlanAndCompletionUntouched()
+    {
+        var settings = ResearchSettings.Default with { Paths = PathConfig.Default with { Evidence = bundleRoot } };
+        var runService = new ResearchRunService(settings);
+        var completions = new ResearchCompletionStore(settings);
+        var adapter = new RecordingAdapter("noop");
+        var runner = new ResearchAdapterRunner(runService, new ToolAdapterRegistry([adapter]), completions);
+        ResolvedProfile profile = BuildProfile(tools: ["noop"], steps: [("run", "run", null)]);
+        var planned = (await runService.PlanAsync(profile, "lab")).Data!;
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => runner.ExecuteAsync(planned.RunId, profile,
+            new AdapterInput("fixture", new Dictionary<string, string>()), Path.Combine(bundleRoot, planned.RunId), new CancellationToken(true)));
+
+        Assert.AreEqual(RunState.Planned, (await runService.GetAsync(planned.RunId)).Data!.State);
+        Assert.AreEqual(ApiErrorKind.NotFound, (await completions.GetAsync(planned.RunId)).ErrorKind);
+        Assert.IsEmpty(adapter.Calls);
+    }
+
+    [TestMethod]
     public async Task Execute_CreatesAdapterStagingSubdirPerAdapter()
     {
         var runSvc = new StubRunService();
@@ -528,6 +685,7 @@ public sealed class ResearchAdapterRunnerTests
         public AdapterOutput? RunOutput { get; set; }
         public AdapterOutput? CollectInput { get; private set; }
         public Func<Task>? RunGate { get; set; }
+        public Func<CancellationToken, Task>? CleanupGate { get; set; }
 
         public Task<ApiResponse<AdapterPreflightResult>> PreflightAsync(AdapterInput input, CancellationToken cancellationToken)
         {
@@ -557,10 +715,11 @@ public sealed class ResearchAdapterRunnerTests
             return Task.FromResult(ApiResponse<AdapterOutput>.Ok(artifacts));
         }
 
-        public Task<ApiResponse> CleanupAsync(string runDir, CancellationToken cancellationToken)
+        public async Task<ApiResponse> CleanupAsync(string runDir, CancellationToken cancellationToken)
         {
             Calls.Add(nameof(CleanupAsync));
-            return Task.FromResult(ApiResponse.Ok());
+            if (CleanupGate is not null) await CleanupGate(cancellationToken).ConfigureAwait(false);
+            return ApiResponse.Ok();
         }
     }
 }

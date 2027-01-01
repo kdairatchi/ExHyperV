@@ -34,15 +34,21 @@ public sealed class ResearchPreflightService : IResearchPreflightService
         ArgumentNullException.ThrowIfNull(context);
         cancellationToken.ThrowIfCancellationRequested();
 
+        return Task.FromResult(ApiResponse<PreflightResult>.Ok(
+            Evaluate(resolved.Profile.Resources.MemoryMiB, resolved.Profile.Resources.DiskGiB, context)));
+    }
+
+    internal static PreflightResult Evaluate(int memoryMiB, int diskGiB, PreflightContext context)
+    {
         List<PreflightCheck> checks = [];
 
         CheckHyperVAvailable(context.Host, checks);
         CheckBaseImage(context.BaseImagePath, checks);
-        CheckMemoryHeadroom(resolved, context.Host, checks);
-        CheckDiskHeadroom(resolved, context.Host, checks);
+        CheckMemoryHeadroom(memoryMiB, context.Host, checks);
+        CheckDiskHeadroom(diskGiB, context.Host, checks);
         CheckCheckpointsAvailable(context.Host, checks);
 
-        return Task.FromResult(ApiResponse<PreflightResult>.Ok(new PreflightResult(checks)));
+        return new PreflightResult(checks);
     }
 
     private static void CheckHyperVAvailable(HostCapabilities host, List<PreflightCheck> checks)
@@ -88,9 +94,9 @@ public sealed class ResearchPreflightService : IResearchPreflightService
             "Base image is readable.", Measured: $"{size} bytes"));
     }
 
-    private static void CheckMemoryHeadroom(ResolvedProfile resolved, HostCapabilities host, List<PreflightCheck> checks)
+    private static void CheckMemoryHeadroom(int memoryMiB, HostCapabilities host, List<PreflightCheck> checks)
     {
-        long required = resolved.Profile.Resources.MemoryMiB;
+        long required = memoryMiB;
         if (host.FreeMemoryMiB < 0)
         {
             checks.Add(new PreflightCheck("probe.resources.memory.inconclusive", ValidationSeverity.Error,
@@ -116,9 +122,9 @@ public sealed class ResearchPreflightService : IResearchPreflightService
             "Host memory headroom is sufficient.", Measured: measured));
     }
 
-    private static void CheckDiskHeadroom(ResolvedProfile resolved, HostCapabilities host, List<PreflightCheck> checks)
+    private static void CheckDiskHeadroom(int diskGiB, HostCapabilities host, List<PreflightCheck> checks)
     {
-        long requiredBytes = (long)resolved.Profile.Resources.DiskGiB * 1024 * 1024 * 1024;
+        long requiredBytes = (long)diskGiB * 1024 * 1024 * 1024;
         if (host.FreeDiskBytes < 0)
         {
             checks.Add(new PreflightCheck("probe.resources.disk.inconclusive", ValidationSeverity.Error,
@@ -129,7 +135,7 @@ public sealed class ResearchPreflightService : IResearchPreflightService
         if (host.FreeDiskBytes < requiredBytes)
         {
             checks.Add(new PreflightCheck("probe.resources.disk.insufficient", ValidationSeverity.Error,
-                $"Profile requires {resolved.Profile.Resources.DiskGiB} GiB but host has only {host.FreeDiskBytes / (1024 * 1024 * 1024)} GiB free on the workspace drive.",
+                $"Profile requires {diskGiB} GiB but host has only {host.FreeDiskBytes / (1024 * 1024 * 1024)} GiB free on the workspace drive.",
                 Measured: measured));
             return;
         }

@@ -142,10 +142,13 @@ public sealed class HyperVDiagnosticsTests
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.AreSame(first, flight.Run(() => throw new AssertFailedException("同一在途读取被重复提交")));
+            Assert.ThrowsExactly<InvalidOperationException>(() => flight.Run(
+                () => throw new AssertFailedException("A fresh admission must reject a pending measurement."),
+                requireFresh: true));
         }
         finally { pending.TrySetResult(true); }
         Assert.IsTrue(await first);
-        Assert.IsFalse(await flight.Run(() => Task.FromResult(false)));
+        Assert.IsFalse(await flight.Run(() => Task.FromResult(false), requireFresh: true));
     }
 
     [TestMethod]

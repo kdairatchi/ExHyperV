@@ -184,6 +184,279 @@ public sealed class ResearchEvidenceServiceTests
             "No commit marker may exist when finalize refused — the writer must not have been invoked.");
     }
 
+    [TestMethod]
+    public async Task FinalizationAndCompletionSaveShareRunTransaction()
+    {
+        Run planned = (await runSvc.PlanAsync(FixtureProfile(), "lab-x")).Data!;
+        Assert.IsTrue((await runSvc.StartAsync(planned.RunId)).Success);
+        Assert.IsTrue((await runSvc.CompleteAsync(planned.RunId)).Success);
+        Assert.IsTrue((await completionStore.SaveAsync(planned.RunId, new(planned.RunId, RunState.Completed, []))).Success);
+        string bundle = Path.Combine(settings.Paths.Evidence, planned.RunId);
+        string orphan = Path.Combine(bundle, ".completion.json.older-attempt.writing");
+        await File.WriteAllTextAsync(orphan, "{");
+        var writer = new PausedWriter();
+        var pausedService = new ResearchEvidenceService(runSvc, completionStore, writer, new ResearchEvidenceVerifier(), settings);
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var finalizing = pausedService.FinalizeAsync(planned.RunId, budget.Token);
+        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
+        try
+        {
+            await writer.Entered.Task.WaitAsync(budget.Token);
+            var save = completionStore.SaveAsync(planned.RunId, new(planned.RunId, RunState.Errored, []), waiting.Token);
+            waiting.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => save);
+        }
+        finally
+        {
+            writer.Release.TrySetResult();
+            await finalizing;
+        }
+
+        Assert.IsTrue(finalizing.Result.Success, finalizing.Result.Error);
+        Assert.IsFalse(File.Exists(orphan));
+        Assert.IsTrue((await service.VerifyAsync(planned.RunId)).Data!.ChecksumVerified);
+        Assert.AreEqual(RunState.Completed, (await completionStore.GetAsync(planned.RunId)).Data!.FinalState);
+    }
+
+    // R-08 ORACLE follow-up (2026-12-31): the evidence-finalization
+    // commit-marker and receipt-calculation boundary are two distinct
+    // surfaces. These tests pin them separately from run-manifest
+    // publication so the caller can distinguish "committed" from
+    // "never committed" at the FAIL return — not only by a second call.
+
+    [TestMethod]
+    public async Task Finalize_CommitMarker_IsAbsentBeforeAndPresentAfterSuccess()
+    {
+        Run planned = (await runSvc.PlanAsync(FixtureProfile(), "lab-x")).Data!;
+        _ = await runSvc.StartAsync(planned.RunId);
+        _ = await runSvc.CompleteAsync(planned.RunId);
+        string bundleRoot = Path.Combine(settings.Paths.Evidence, planned.RunId);
+        Directory.CreateDirectory(bundleRoot);
+        _ = await completionStore.SaveAsync(planned.RunId,
+            new ResearchRunCompletion(planned.RunId, RunState.Completed, []));
+        string commitMarker = Path.Combine(bundleRoot, ResearchEvidenceBundleWriter.ManifestSha256FileName);
+
+        Assert.IsFalse(File.Exists(commitMarker),
+            "Pre-condition: no commit marker before finalize.");
+
+        ApiResponse<FinalizationReceipt> result = await service.FinalizeAsync(planned.RunId, CancellationToken.None);
+
+        Assert.IsTrue(result.Success, result.Error);
+        Assert.IsTrue(File.Exists(commitMarker),
+            "Commit marker (manifest.sha256) is the single on-disk signal that the bundle is committed.");
+    }
+
+    [TestMethod]
+    public async Task Finalize_ReceiptManifestSha256_EqualsOnDiskCommitMarkerHash()
+    {
+        // Receipt-calculation boundary: the receipt's ManifestSha256 is a
+        // SHA-256 over the committed on-disk marker file, not over its
+        // in-memory computation. Callers that re-verify the receipt must
+        // be able to hash the file back and get the same value.
+        Run planned = (await runSvc.PlanAsync(FixtureProfile(), "lab-x")).Data!;
+        _ = await runSvc.StartAsync(planned.RunId);
+        _ = await runSvc.CompleteAsync(planned.RunId);
+        string bundleRoot = Path.Combine(settings.Paths.Evidence, planned.RunId);
+        Directory.CreateDirectory(bundleRoot);
+        _ = await completionStore.SaveAsync(planned.RunId,
+            new ResearchRunCompletion(planned.RunId, RunState.Completed, []));
+
+        ApiResponse<FinalizationReceipt> result = await service.FinalizeAsync(planned.RunId, CancellationToken.None);
+
+        Assert.IsTrue(result.Success, result.Error);
+        string commitMarker = Path.Combine(bundleRoot, ResearchEvidenceBundleWriter.ManifestSha256FileName);
+        byte[] fileBytes = await File.ReadAllBytesAsync(commitMarker);
+        string recomputedHash = Convert.ToHexString(SHA256.HashData(fileBytes)).ToLowerInvariant();
+        Assert.AreEqual(recomputedHash, result.Data!.ManifestSha256,
+            "The receipt must expose a hash the caller can re-verify from the committed on-disk bytes.");
+    }
+
+    [TestMethod]
+    public async Task Finalize_WriterReturnsFail_CommitMarkerAbsent_SecondCallCanRetry()
+    {
+        // Pre-commit failure boundary: when the writer returns Fail
+        // (before its File.Move of manifest.sha256), the service
+        // forwards the error, no commit marker lands on disk, and
+        // a retry-grade caller can call FinalizeAsync again without
+        // seeing evidence.finalize.alreadyFinalized.
+        Run planned = (await runSvc.PlanAsync(FixtureProfile(), "lab-x")).Data!;
+        _ = await runSvc.StartAsync(planned.RunId);
+        _ = await runSvc.CompleteAsync(planned.RunId);
+        string bundleRoot = Path.Combine(settings.Paths.Evidence, planned.RunId);
+        Directory.CreateDirectory(bundleRoot);
+        _ = await completionStore.SaveAsync(planned.RunId,
+            new ResearchRunCompletion(planned.RunId, RunState.Completed, []));
+
+        var failing = new FailingWriter("bundle.writer.finalize.failed: simulated failure");
+        var failingService = new ResearchEvidenceService(
+            runSvc, completionStore, failing, new ResearchEvidenceVerifier(), settings);
+
+        ApiResponse<FinalizationReceipt> first = await failingService.FinalizeAsync(planned.RunId, CancellationToken.None);
+        Assert.IsFalse(first.Success);
+        StringAssert.Contains(first.Error!, "bundle.writer.finalize.failed");
+        string commitMarker = Path.Combine(bundleRoot, ResearchEvidenceBundleWriter.ManifestSha256FileName);
+        Assert.IsFalse(File.Exists(commitMarker),
+            "Writer failure before its commit must leave no commit marker — the receipt-calc boundary is unreachable.");
+
+        // The retry on the real service must succeed — the earlier
+        // failure did NOT commit, so the second call is not refused
+        // with alreadyFinalized.
+        ApiResponse<FinalizationReceipt> retry = await service.FinalizeAsync(planned.RunId, CancellationToken.None);
+        Assert.IsTrue(retry.Success, retry.Error);
+        Assert.IsTrue(File.Exists(commitMarker));
+    }
+
+    /// <summary>
+    /// ORACLE 2026-12-31 R-08 bounded verification: the earlier test with
+    /// this name asserted the commit-marker's presence but did NOT exercise
+    /// a real post-commit failure — the writer succeeded and the receipt
+    /// calc also succeeded, so the "ReceiptCalcFailure" claim was vacuous.
+    /// This test exercises an actual post-commit failure: the real writer
+    /// commits manifest.sha256 via its File.Move, then an exclusive
+    /// (FileShare.None) handle is held open on that marker so the
+    /// service's subsequent SHA-256 read fails with ERROR_SHARING_VIOLATION.
+    /// The commit-marker IS on disk; the receipt step cannot complete.
+    /// </summary>
+    [TestMethod]
+    public async Task Finalize_PostCommitReceiptFailure_LeavesCommitMarker_AndRecoversThroughVerify()
+    {
+        Run planned = (await runSvc.PlanAsync(FixtureProfile(), "lab-x")).Data!;
+        _ = await runSvc.StartAsync(planned.RunId);
+        _ = await runSvc.CompleteAsync(planned.RunId);
+        string bundleRoot = Path.Combine(settings.Paths.Evidence, planned.RunId);
+        Directory.CreateDirectory(bundleRoot);
+        _ = await completionStore.SaveAsync(planned.RunId,
+            new ResearchRunCompletion(planned.RunId, RunState.Completed, []));
+
+        using var lockingWriter = new CommitAndLockWriter();
+        var sabotagedService = new ResearchEvidenceService(
+            runSvc, completionStore, lockingWriter, new ResearchEvidenceVerifier(), settings);
+
+        ApiResponse<FinalizationReceipt> first = await sabotagedService.FinalizeAsync(planned.RunId, CancellationToken.None);
+        string commitMarker = Path.Combine(bundleRoot, ResearchEvidenceBundleWriter.ManifestSha256FileName);
+
+        Assert.IsFalse(first.Success,
+            "Post-commit receipt-calc failure must surface as a Fail envelope — the caller observing success would assume the receipt was produced.");
+        Assert.AreEqual(ApiErrorKind.AccessDenied, first.ErrorKind,
+            "Shared-violation during the SHA-256 read is classified as AccessDenied, not Conflict.");
+        Assert.IsTrue(File.Exists(commitMarker),
+            "After a POST-commit failure, the commit marker is on disk — the bundle is observably committed.");
+
+        // Release the lock so the recovery steps can actually read the
+        // marker file.
+        lockingWriter.Release();
+
+        // Recovery via research_evidence_verify (the external MCP tool
+        // calls through ResearchEvidenceService.VerifyAsync). The bundle
+        // committed by the writer must verify cleanly: every artifact
+        // referenced in manifest.sha256 is on disk and still hashes.
+        ApiResponse<BundleVerificationResult> verify = await service.VerifyAsync(planned.RunId);
+        Assert.IsTrue(verify.Success, verify.Error);
+        Assert.IsTrue(verify.Data!.ChecksumVerified,
+            "A bundle that committed its manifest.sha256 must verify — the receipt-calc failure never touched the integrity bytes.");
+
+        // Observable "committed" signal: a second FinalizeAsync must refuse
+        // with alreadyFinalized / Conflict, which is how callers distinguish
+        // "committed but no receipt" from "never committed" at retry time.
+        ApiResponse<FinalizationReceipt> second = await service.FinalizeAsync(planned.RunId, CancellationToken.None);
+        Assert.IsFalse(second.Success);
+        Assert.AreEqual(ApiErrorKind.Conflict, second.ErrorKind);
+        StringAssert.Contains(second.Error!, "evidence.finalize.alreadyFinalized");
+    }
+
+    [TestMethod]
+    public async Task Finalize_PreCommitCancellation_CommitMarkerNeverAppears()
+    {
+        // Cancellation-before-commit boundary: a cancelled finalize
+        // whose writer cancelled mid-serialize must leave the bundle
+        // uncommitted — same observable state as never-committed.
+        Run planned = (await runSvc.PlanAsync(FixtureProfile(), "lab-x")).Data!;
+        _ = await runSvc.StartAsync(planned.RunId);
+        _ = await runSvc.CompleteAsync(planned.RunId);
+        string bundleRoot = Path.Combine(settings.Paths.Evidence, planned.RunId);
+        Directory.CreateDirectory(bundleRoot);
+        _ = await completionStore.SaveAsync(planned.RunId,
+            new ResearchRunCompletion(planned.RunId, RunState.Completed, []));
+
+        using var pausedCts = new CancellationTokenSource();
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var writer = new PausedWriter();
+        var pausedService = new ResearchEvidenceService(
+            runSvc, completionStore, writer, new ResearchEvidenceVerifier(), settings);
+
+        Task<ApiResponse<FinalizationReceipt>> finalizing = pausedService.FinalizeAsync(planned.RunId, pausedCts.Token);
+        try
+        {
+            await writer.Entered.Task.WaitAsync(budget.Token);
+            pausedCts.Cancel();  // Cancel before PausedWriter forwards to the real writer.
+            writer.Release.TrySetResult();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => finalizing);
+        }
+        catch
+        {
+            writer.Release.TrySetResult();
+            throw;
+        }
+
+        string commitMarker = Path.Combine(bundleRoot, ResearchEvidenceBundleWriter.ManifestSha256FileName);
+        Assert.IsFalse(File.Exists(commitMarker),
+            "Pre-commit cancellation must not leave a commit marker — the bundle is observably not committed.");
+    }
+
+    private sealed class PausedWriter : IResearchEvidenceBundleWriter
+    {
+        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<ApiResponse> FinalizeAsync(string bundleRoot, ResearchRunCompletion completion, CancellationToken cancellationToken)
+        {
+            Entered.TrySetResult();
+            await Release.Task.WaitAsync(cancellationToken);
+            return await new ResearchEvidenceBundleWriter().FinalizeAsync(bundleRoot, completion, cancellationToken);
+        }
+    }
+
+    private sealed class FailingWriter(string reason) : IResearchEvidenceBundleWriter
+    {
+        public Task<ApiResponse> FinalizeAsync(string bundleRoot, ResearchRunCompletion completion, CancellationToken cancellationToken)
+            => Task.FromResult(ApiResponse.Fail(reason, kind: ApiErrorKind.OperationFailed));
+    }
+
+    private sealed class CommitOnlyWriter : IResearchEvidenceBundleWriter
+    {
+        public Task<ApiResponse> FinalizeAsync(string bundleRoot, ResearchRunCompletion completion, CancellationToken cancellationToken)
+            => new ResearchEvidenceBundleWriter().FinalizeAsync(bundleRoot, completion, cancellationToken);
+    }
+
+    /// <summary>
+    /// Delegates to the real writer (so manifest.sha256 commits), then
+    /// holds an exclusive FileShare.None handle on the committed marker
+    /// before returning. This forces the caller's subsequent SHA-256
+    /// open — <c>FileAccess.Read, FileShare.Read</c> — to fail with
+    /// ERROR_SHARING_VIOLATION, exercising the genuine post-commit
+    /// receipt-calc failure boundary.
+    /// </summary>
+    private sealed class CommitAndLockWriter : IResearchEvidenceBundleWriter, IDisposable
+    {
+        private FileStream? lockStream;
+
+        public async Task<ApiResponse> FinalizeAsync(string bundleRoot, ResearchRunCompletion completion, CancellationToken cancellationToken)
+        {
+            ApiResponse result = await new ResearchEvidenceBundleWriter()
+                .FinalizeAsync(bundleRoot, completion, cancellationToken).ConfigureAwait(false);
+            if (!result.Success) return result;
+
+            string manifestSha256Path = Path.Combine(bundleRoot,
+                ResearchEvidenceBundleWriter.ManifestSha256FileName);
+            lockStream = new FileStream(manifestSha256Path, FileMode.Open,
+                FileAccess.Read, FileShare.None);
+            return result;
+        }
+
+        public void Release() { lockStream?.Dispose(); lockStream = null; }
+        public void Dispose() => Release();
+    }
+
     private static ResolvedProfile FixtureProfile()
     {
         Profile p = new()

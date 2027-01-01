@@ -78,6 +78,53 @@ public sealed class ResearchEvidenceBundleWriterTests
     }
 
     [TestMethod]
+    public async Task Finalize_ReusesExactlyOneArtifactDigestInBothManifests()
+    {
+        const string expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        string artifactPath = Path.Combine(Directory.CreateDirectory(Path.Combine(bundleRoot, "artifacts", "noop")).FullName, "out.txt");
+        await File.WriteAllTextAsync(artifactPath, "abc");
+        int artifactOpens = 0;
+        var writer = new ResearchEvidenceBundleWriter(null, path =>
+        {
+            if (path == artifactPath) artifactOpens++;
+            return File.OpenRead(path);
+        });
+
+        var result = await writer.FinalizeAsync(bundleRoot, BuildCompletion("r", RunState.Completed, "noop"), CancellationToken.None);
+
+        Assert.IsTrue(result.Success, result.Error);
+        Assert.AreEqual(1, artifactOpens);
+        var inner = JsonSerializer.Deserialize(
+            await File.ReadAllBytesAsync(Path.Combine(bundleRoot, "evidence-manifest.json")),
+            EvidenceJsonContext.Default.EvidenceManifest)!;
+        Assert.AreEqual(expected, inner.Adapters.Single().Artifacts.Single().Sha256);
+        CollectionAssert.Contains(await File.ReadAllLinesAsync(Path.Combine(bundleRoot, "manifest.sha256")),
+            $"{expected}  artifacts/noop/out.txt");
+        Assert.IsTrue((await new ResearchEvidenceVerifier().VerifyAsync(bundleRoot, CancellationToken.None)).Data!.ChecksumVerified);
+    }
+
+    [TestMethod]
+    public async Task Finalize_ArtifactChangesDuringDigest_RefusesCommit()
+    {
+        string artifactPath = Path.Combine(Directory.CreateDirectory(Path.Combine(bundleRoot, "artifacts", "noop")).FullName, "out.txt");
+        await File.WriteAllTextAsync(artifactPath, "abc");
+        var writer = new ResearchEvidenceBundleWriter(null, path =>
+        {
+            if (path != artifactPath) return File.OpenRead(path);
+            byte[] original = File.ReadAllBytes(path);
+            File.WriteAllText(path, "changed while being read");
+            return new MemoryStream(original);
+        });
+
+        var result = await writer.FinalizeAsync(bundleRoot, BuildCompletion("r", RunState.Completed, "noop"), CancellationToken.None);
+
+        Assert.IsFalse(result.Success);
+        StringAssert.Contains(result.Error, "bundle.artifact.mutatedDuringCommit");
+        Assert.IsFalse(File.Exists(Path.Combine(bundleRoot, "manifest.sha256")));
+        Assert.IsFalse(File.Exists(Path.Combine(bundleRoot, "evidence-manifest.json")));
+    }
+
+    [TestMethod]
     public async Task Finalize_EvidenceManifestContainsPerAdapterRecords()
     {
         string artifactDir = Path.Combine(bundleRoot, "artifacts", "hash-metadata");
