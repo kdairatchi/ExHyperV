@@ -41,16 +41,33 @@ public sealed class HashMetadataAdapter : IToolAdapter
     private const int CopyBufferSize = 1 << 20; // 1 MiB
 
     private readonly ResearchSettings settings;
+    private readonly IResearchSettingsAccessor? accessor;
 
     /// <summary>Create an adapter rooted at the given settings.</summary>
     public HashMetadataAdapter(ResearchSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
         this.settings = settings;
+        this.accessor = null;
     }
 
     /// <summary>Create an adapter rooted at <see cref="ResearchSettings.Default"/>.</summary>
     public HashMetadataAdapter() : this(ResearchSettings.Default) { }
+
+    /// <summary>
+    /// R-06: accessor-backed construction. Each <see cref="RunAsync"/> call
+    /// loads a fresh effective-settings snapshot so overlay changes to
+    /// <c>MaxAdapterInputBytes</c> reach the input-size check without a
+    /// process restart. Accessor Fail (malformed overlay, locked file,
+    /// cancellation) propagates to the caller unchanged — never a silent
+    /// fall-back to <see cref="ResearchSettings.Default"/>.
+    /// </summary>
+    internal HashMetadataAdapter(IResearchSettingsAccessor accessor)
+    {
+        ArgumentNullException.ThrowIfNull(accessor);
+        this.settings = ResearchSettings.Default;
+        this.accessor = accessor;
+    }
 
     /// <inheritdoc />
     public ToolMetadata Metadata { get; } = new(
@@ -90,15 +107,32 @@ public sealed class HashMetadataAdapter : IToolAdapter
                 "adapter.hashMetadata.runDir.required: runDir must be a non-empty path.",
                 kind: ApiErrorKind.InvalidArgument);
 
+        // R-06: Load the per-operation effective settings so the cap
+        // check reads the current on-disk overlay, never a stale
+        // frozen snapshot. Accessor failure propagates — never a
+        // silent fall-back to ResearchSettings.Default.
+        ResearchSettings operationSettings;
+        if (accessor is not null)
+        {
+            ApiResponse<ResearchSettings> snap = await accessor.GetCurrentAsync(cancellationToken).ConfigureAwait(false);
+            if (!snap.Success || snap.Data is null)
+                return ApiResponse<AdapterOutput>.Fail(snap.Error!, kind: snap.ErrorKind, exception: snap.Exception);
+            operationSettings = snap.Data;
+        }
+        else
+        {
+            operationSettings = settings;
+        }
+
         // Defence in depth: re-check what Preflight checked.
         if (!File.Exists(input.TargetPath))
             return ApiResponse<AdapterOutput>.Fail(
                 $"adapter.hashMetadata.target.notFound: '{input.TargetPath}' does not exist.",
                 kind: ApiErrorKind.NotFound);
         FileInfo info = new(input.TargetPath);
-        if (info.Length > settings.Limits.MaxAdapterInputBytes)
+        if (info.Length > operationSettings.Limits.MaxAdapterInputBytes)
             return ApiResponse<AdapterOutput>.Fail(
-                $"adapter.hashMetadata.target.oversize: '{input.TargetPath}' is {info.Length} bytes; limit is {settings.Limits.MaxAdapterInputBytes}.",
+                $"adapter.hashMetadata.target.oversize: '{input.TargetPath}' is {info.Length} bytes; limit is {operationSettings.Limits.MaxAdapterInputBytes}.",
                 kind: ApiErrorKind.InvalidState);
 
         Directory.CreateDirectory(runDir);

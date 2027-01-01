@@ -22,7 +22,7 @@ namespace ExHyperV.Mcp.Tools;
 /// researcher the dotted code they need to overlay.
 /// </remarks>
 [McpServerToolType]
-public sealed class ResearchProfileTools(IResearchProfileStore store, ProfileResolver resolver)
+public sealed class ResearchProfileTools(IResearchProfileStore store, ProfileResolver resolver, IResearchSettingsService settingsService)
 {
     [CoreBinding(typeof(IResearchProfileStore), nameof(IResearchProfileStore.ListIds))]
     [McpServerTool(Name = "research_profile_list", Title = "List Research Profiles", ReadOnly = true, OpenWorld = false)]
@@ -35,11 +35,24 @@ public sealed class ResearchProfileTools(IResearchProfileStore store, ProfileRes
 
     [CoreBinding(typeof(IResearchProfileStore), nameof(IResearchProfileStore.GetAsync), typeof(string), typeof(CancellationToken))]
     [McpServerTool(Name = "research_profile_get", Title = "Get Research Profile", ReadOnly = true, OpenWorld = false)]
-    [Description("Load and validate a built-in research profile by ID without composing its extends chain.")]
+    [Description("Load and validate a built-in research profile by ID against the CURRENT effective settings (overlay-aware). Fails with the first Error-severity finding when the fetched profile no longer passes under effective policy.")]
     public Task<CallToolResult> Get(
         [Description("Built-in profile id, e.g. 'windows-binary-triage'.")] string id,
         CancellationToken cancellationToken = default) => ToolReply.Run(async () =>
-        ToolReply.From(await store.GetAsync(id, cancellationToken)));
+    {
+        // R-06: re-validate the fetched profile against the CURRENT
+        // effective settings so overlay promotions (e.g. Warning -> Error)
+        // are observed without a process restart. The public
+        // IResearchSettingsService.LoadAsync is the same seam the internal
+        // IResearchSettingsAccessor wraps — used directly here to keep
+        // the accessor type internal.
+        ApiResponse<Profile> loaded = await store.GetAsync(id, cancellationToken).ConfigureAwait(false);
+        if (!loaded.Success || loaded.Data is null) return ToolReply.From(loaded);
+        ApiResponse<SettingsLoadResult> snap = await settingsService.LoadAsync(cancellationToken).ConfigureAwait(false);
+        if (!snap.Success || snap.Data is null)
+            return ToolReply.From(ApiResponse<Profile>.Fail(snap.Error!, kind: snap.ErrorKind, exception: snap.Exception));
+        return ToolReply.From(store.Validate(loaded.Data, snap.Data.Settings));
+    });
 
     [CoreBinding(typeof(ProfileResolver), nameof(ProfileResolver.ResolveAsync), typeof(string), typeof(CancellationToken))]
     [McpServerTool(Name = "research_profile_resolve", Title = "Resolve Research Profile", ReadOnly = true, OpenWorld = false)]

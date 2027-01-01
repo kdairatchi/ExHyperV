@@ -85,6 +85,15 @@ public sealed class ResearchSettingsLoader : IResearchSettingsLoader
                 $"settings.safety.parse.failed: {path}: {ex.Message}",
                 kind: ApiErrorKind.InvalidArgument, exception: ex);
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // R-06: locked / unreadable overlay surfaces as a predictable
+            // settings-layer Fail. Never fall back to defaults silently.
+            return ApiResponse<SafetyPolicy>.Fail(
+                $"settings.safety.read.failed: {path}: {ex.Message}",
+                kind: ex is UnauthorizedAccessException ? ApiErrorKind.AccessDenied : ApiErrorKind.OperationFailed,
+                exception: ex);
+        }
 
         if (file is null)
             return ApiResponse<SafetyPolicy>.Fail(
@@ -152,6 +161,13 @@ public sealed class ResearchSettingsLoader : IResearchSettingsLoader
             return ApiResponse<LimitPolicy>.Fail(
                 $"settings.limits.parse.failed: {path}: {ex.Message}",
                 kind: ApiErrorKind.InvalidArgument, exception: ex);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ApiResponse<LimitPolicy>.Fail(
+                $"settings.limits.read.failed: {path}: {ex.Message}",
+                kind: ex is UnauthorizedAccessException ? ApiErrorKind.AccessDenied : ApiErrorKind.OperationFailed,
+                exception: ex);
         }
 
         if (file is null)
@@ -252,6 +268,13 @@ public sealed class ResearchSettingsLoader : IResearchSettingsLoader
             return ApiResponse<AllowedValues>.Fail(
                 $"settings.allowedValues.parse.failed: {path}: {ex.Message}",
                 kind: ApiErrorKind.InvalidArgument, exception: ex);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ApiResponse<AllowedValues>.Fail(
+                $"settings.allowedValues.read.failed: {path}: {ex.Message}",
+                kind: ex is UnauthorizedAccessException ? ApiErrorKind.AccessDenied : ApiErrorKind.OperationFailed,
+                exception: ex);
         }
 
         if (file is null)

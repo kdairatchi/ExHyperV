@@ -22,8 +22,11 @@ public sealed class ResearchLabService : IResearchLabService
     public const string DifferencingDiskFileName = "lab.vhdx";
 
     private readonly ResearchSettings settings;
+    private readonly IResearchSettingsAccessor? accessor;
     private readonly ILabHyperVBackend backend;
     private readonly IResearchPathProbe pathProbe;
+    private readonly LabPreflightGate preflight;
+    private readonly Func<Stream, Lab, CancellationToken, Task> serialize;
 
     /// <summary>Create a service rooted at <see cref="ResearchSettings.Default"/>.</summary>
     public ResearchLabService(ILabHyperVBackend backend) : this(ResearchSettings.Default, backend) { }
@@ -32,13 +35,48 @@ public sealed class ResearchLabService : IResearchLabService
     public ResearchLabService(ResearchSettings settings, ILabHyperVBackend backend)
         : this(settings, backend, ResearchPathProbe.Instance) { }
 
-    internal ResearchLabService(ResearchSettings settings, ILabHyperVBackend backend, IResearchPathProbe pathProbe)
+    internal ResearchLabService(ResearchSettings settings, ILabHyperVBackend backend, IResearchPathProbe pathProbe,
+        LabPreflightGate? preflight = null, Func<Stream, Lab, CancellationToken, Task>? serialize = null,
+        IResearchSettingsAccessor? accessor = null)
     {
         this.pathProbe = pathProbe;
+        this.preflight = preflight ?? new LabPreflightGate();
+        this.serialize = serialize ?? ((stream, lab, token) =>
+            JsonSerializer.SerializeAsync(stream, lab, LabJsonContext.Default.Lab, token));
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(backend);
         this.settings = settings;
+        this.accessor = accessor;
         this.backend = backend;
+    }
+
+    /// <summary>
+    /// R-06: accessor-backed construction. Operations that enforce
+    /// overlay-controllable policy (today: checkpoint cap) load a per-operation
+    /// snapshot via <paramref name="accessor"/> so overlay writes reach the
+    /// check without a process restart. Path and seam deps stay on
+    /// <paramref name="settings"/>: only the Limits read for the cap check
+    /// is switched over, keeping the blast radius small.
+    /// </summary>
+    internal ResearchLabService(ResearchSettings settings, ILabHyperVBackend backend,
+        IResearchSettingsAccessor accessor)
+        : this(settings, backend, ResearchPathProbe.Instance, accessor: accessor)
+    {
+        ArgumentNullException.ThrowIfNull(accessor);
+    }
+
+    /// <summary>
+    /// R-06: load the per-operation settings snapshot. When this service
+    /// was constructed without an accessor, returns the frozen settings
+    /// (policy drift immaterial for that path). When constructed with one,
+    /// the accessor's Fail (malformed overlay, locked file, invariant
+    /// override detected, cancellation) propagates to the caller unchanged —
+    /// never a silent fall-back to <see cref="ResearchSettings.Default"/>.
+    /// </summary>
+    private async System.Threading.Tasks.ValueTask<ApiResponse<ResearchSettings>> LoadOperationSettingsAsync(CancellationToken cancellationToken)
+    {
+        if (accessor is null) return ApiResponse<ResearchSettings>.Ok(settings);
+        return await accessor.GetCurrentAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -48,6 +86,13 @@ public sealed class ResearchLabService : IResearchLabService
         if (string.IsNullOrWhiteSpace(baseImagePath))
             return ApiResponse<Lab>.Fail("lab.baseImagePath.required: baseImagePath must not be empty.",
                 kind: ApiErrorKind.InvalidArgument);
+
+        try { baseImagePath = Path.GetFullPath(baseImagePath); }
+        catch (Exception ex) when (ex is ArgumentException or PathTooLongException)
+        {
+            return ApiResponse<Lab>.Fail("lab.baseImagePath.invalid: base image path is invalid.",
+                kind: ApiErrorKind.InvalidArgument, exception: ex);
+        }
 
         string labId = Guid.CreateVersion7().ToString("D");
         // Resolve the freshly-generated id to produce the canonical owned
@@ -75,7 +120,8 @@ public sealed class ResearchLabService : IResearchLabService
             State: LabState.Planning,
             StateReason: null,
             CreatedAtUtc: now,
-            LastTransitionAtUtc: now);
+            LastTransitionAtUtc: now,
+            DiskGiB: resolved.Profile.Resources.DiskGiB);
 
         return await WriteAsync(lab, cancellationToken).ConfigureAwait(false);
     }
@@ -83,6 +129,7 @@ public sealed class ResearchLabService : IResearchLabService
     /// <inheritdoc/>
     public async Task<ApiResponse<Lab>> CreateAsync(string labId, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         ApiResponse<Lab> loaded = await GetAsync(labId, cancellationToken).ConfigureAwait(false);
         if (!loaded.Success || loaded.Data is null) return loaded;
         Lab lab = loaded.Data;
@@ -113,6 +160,21 @@ public sealed class ResearchLabService : IResearchLabService
         ApiResponse<ResolvedResearchPath> createPath = ResearchIdentity.ResolveLab(settings, lab.LabId);
         if (!createPath.Success || createPath.Data is null)
             return ApiResponse<Lab>.Fail(createPath.Error!, kind: createPath.ErrorKind, exception: createPath.Exception);
+        ApiResponse<LabHostFacts> admission = await preflight.AdmitAsync(
+            lab, createPath.Data.OwnedFolder, cancellationToken).ConfigureAwait(false);
+        if (!admission.Success || admission.Data is null) return ApiResponse<Lab>.FromFailure(admission);
+
+        // Recheck the persisted plan and lifetime after measurement, before the first provisioning effect.
+        ApiResponse<Lab> current = await GetAsync(labId, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!current.Success) return current;
+        if (current.Data != lab)
+            return ApiResponse<Lab>.Fail("lab.preflight.mismatch: the lab plan changed before provisioning.",
+                kind: ApiErrorKind.InvalidState);
+        ApiResponse freshness = preflight.CheckFreshness(admission.Data);
+        if (!freshness.Success) return ApiResponse<Lab>.FromFailure(freshness);
+
+        cancellationToken.ThrowIfCancellationRequested();
         Directory.CreateDirectory(createPath.Data.OwnedFolder);
 
         // Step 1: create differencing disk.
@@ -158,7 +220,138 @@ public sealed class ResearchLabService : IResearchLabService
             StateReason = null,
             LastTransitionAtUtc = DateTime.UtcNow,
         };
-        return await WriteAsync(provisioned, cancellationToken).ConfigureAwait(false);
+        ApiResponse<Lab> publishResult;
+        try
+        {
+            publishResult = await WriteAsync(provisioned, cancellationToken).ConfigureAwait(false);
+            if (publishResult.Success) return publishResult;
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancellation during the final publish still leaves us with a
+            // VM and disk created in Hyper-V. Compensate best-effort using
+            // CancellationToken.None so the caller's cancellation does not
+            // leak resources. Then re-throw to honor the cancellation
+            // contract (R-08: cancellation propagates as OCE).
+            await CompensateForUnpublishablePlan(lab, vmResult.Data,
+                publishError: "operation cancelled before manifest was published",
+                cancellationToken: CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+
+        // Non-cancellation publication failure: run ownership-checked
+        // compensation on the resources we just created, then surface a
+        // structured error so GetAsync and callers can distinguish this
+        // from a disk/vm failure or a never-ran create.
+        return await CompensateForUnpublishablePlan(lab, vmResult.Data,
+            publishError: publishResult.Error!,
+            cancellationToken: cancellationToken,
+            publishException: publishResult.Exception).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Tear down the VM+disk this call just created when the final
+    /// Provisioned-state manifest write fails. Ownership of the resources
+    /// is self-evident: both identities come from the just-completed
+    /// backend calls within this same <c>CreateAsync</c> invocation.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This runs even if <paramref name="cancellationToken"/> is cancelled
+    /// — the cleanup is forwarded as best-effort; leaking a Hyper-V VM
+    /// is worse than ignoring a late cancellation on the compensation
+    /// path. The caller still sees the underlying failure or cancellation
+    /// at the method boundary.
+    /// </para>
+    /// <para>
+    /// On top of the resource cleanup the method attempts an
+    /// <c>Errored</c>-state manifest write so a later <c>GetAsync</c>
+    /// surfaces the failure. The attempt is best-effort: if the serializer
+    /// is still broken, the manifest stays at its pre-call state and the
+    /// caller learns about the outcome through the returned error.
+    /// </para>
+    /// </remarks>
+    private async Task<ApiResponse<Lab>> CompensateForUnpublishablePlan(
+        Lab lab, LabResourceBinding binding, string publishError,
+        CancellationToken cancellationToken, Exception? publishException = null)
+    {
+        List<string> compensationNotes = [];
+
+        // Step 1: destroy the VM. The GUID comes from vmResult.Data (just
+        // returned by CreateVmAsync in this same CreateAsync invocation);
+        // the disk path is the canonical owned path we computed before
+        // CreateDifferencingDiskAsync. Neither can correspond to an
+        // unrelated lab's resources.
+        ApiResponse vmDown = await backend.DestroyVmAsync(binding.VmId, cancellationToken).ConfigureAwait(false);
+
+        if (!vmDown.Success)
+        {
+            // VM destroy failed. Retain the disk: deleting a VHDX that is
+            // still attached to a live VM can corrupt the running guest.
+            // Both orphan identities surface for operator recovery; the
+            // disk file remains on disk at lab.DifferencingDiskPath and
+            // the VM remains registered under binding.VmId.
+            compensationNotes.Add($"vm destroy failed: {vmDown.Error}");
+            compensationNotes.Add(
+                $"disk retained: VM {binding.VmId:D} may still own disk '{lab.DifferencingDiskPath}'.");
+        }
+        else
+        {
+            // Step 2: reuse the existing ownership validation seam. Build
+            // a transient Lab-with-binding (lab.Resources was null during
+            // the initial write path) and ask the backend to verify the
+            // disk identity — allowMissing:true because the VM was just
+            // destroyed and should no longer be registered.
+            Lab labWithBinding = lab with { Resources = binding };
+            ApiResponse ownership = await backend.VerifyOwnershipAsync(
+                labWithBinding, allowMissing: true, cancellationToken).ConfigureAwait(false);
+            if (!ownership.Success)
+            {
+                // Ownership verification failed — the disk at the expected
+                // path might not be the one we created. Retain it; the
+                // operator needs to inspect before anything else deletes
+                // those bytes.
+                compensationNotes.Add(
+                    $"disk retained: ownership verification before cleanup failed: {ownership.Error}");
+            }
+            else
+            {
+                // Step 3: delete the disk. Any backend failure here still
+                // surfaces an orphan to the operator.
+                ApiResponse diskDown = await backend.DeleteDiskAsync(
+                    lab.DifferencingDiskPath, cancellationToken).ConfigureAwait(false);
+                if (!diskDown.Success)
+                    compensationNotes.Add($"disk delete failed: {diskDown.Error}");
+            }
+        }
+
+        string compensationSummary = compensationNotes.Count == 0
+            ? "Compensation deleted the VM and disk this call created."
+            : $"Compensation partially failed: {string.Join("; ", compensationNotes)}.";
+        string erroredReason = $"lab.create.publicationFailed: {publishError}. {compensationSummary}";
+
+        // Best-effort Errored manifest write — gives GetAsync something
+        // to surface. The Resources binding is preserved so an operator
+        // reading the manifest learns the VM GUID + disk path for
+        // manual cleanup when compensation partially or fully failed.
+        // If this ALSO fails, AtomicResearchManifest's staging+move
+        // pattern leaves the prior (Planning) manifest bytes intact; the
+        // Fail envelope then carries the recovery-publication failure so
+        // the caller does not assume GetAsync reflects the current state.
+        Lab errored = lab with
+        {
+            Resources = binding,
+            State = LabState.Errored,
+            StateReason = erroredReason,
+            LastTransitionAtUtc = DateTime.UtcNow,
+        };
+        ApiResponse<Lab> recoveryWrite = await WriteAsync(errored, cancellationToken).ConfigureAwait(false);
+
+        string envelopeReason = recoveryWrite.Success
+            ? erroredReason
+            : $"{erroredReason} recovery manifest write failed, so GetAsync may still show Planning: {recoveryWrite.Error}.";
+
+        return ApiResponse<Lab>.Fail(envelopeReason, kind: ApiErrorKind.OperationFailed, exception: publishException);
     }
 
     /// <inheritdoc/>
@@ -305,7 +498,8 @@ public sealed class ResearchLabService : IResearchLabService
                 (attributes & FileAttributes.Directory) != 0)
                 return ApiResponse<Lab>.Fail($"lab.notFound: no manifest for labId '{resolved.Data.CanonicalId}'.",
                     kind: ApiErrorKind.NotFound);
-            await using FileStream stream = File.OpenRead(manifestPath);
+            await using FileStream stream = new(manifestPath, FileMode.Open, FileAccess.Read,
+                FileShare.Read | FileShare.Delete);
             Lab? lab = await JsonSerializer.DeserializeAsync(stream, LabJsonContext.Default.Lab, cancellationToken).ConfigureAwait(false);
             if (lab is null)
                 return ApiResponse<Lab>.Fail($"lab.manifest.null: manifest for '{resolved.Data.CanonicalId}' deserialised to null.",
@@ -360,13 +554,22 @@ public sealed class ResearchLabService : IResearchLabService
                 $"lab.checkpoint.wrongState: Checkpoint requires Provisioned, Running or Stopped (currently {lab.State}).",
                 kind: ApiErrorKind.InvalidState);
 
+        // R-06: Load a per-operation settings snapshot so overlay writes
+        // since this service's construction reach the cap check without
+        // a process restart. When no accessor was wired, this is a cheap
+        // alias for the frozen settings.
+        ApiResponse<ResearchSettings> snap = await LoadOperationSettingsAsync(cancellationToken).ConfigureAwait(false);
+        if (!snap.Success || snap.Data is null)
+            return ApiResponse<LabCheckpoint>.Fail(snap.Error!, kind: snap.ErrorKind, exception: snap.Exception);
+        ResearchSettings operationSettings = snap.Data;
+
         // Enforce MaxCheckpointsPerLab before reaching the backend.
         var owned = await GetBoundVmAsync(lab, allowMissing: false, cancellationToken).ConfigureAwait(false);
         if (!owned.Success) return ApiResponse<LabCheckpoint>.FromFailure(owned);
         ApiResponse<IReadOnlyList<BackendCheckpoint>> existing = await backend.ListCheckpointsAsync(owned.Data, cancellationToken).ConfigureAwait(false);
         if (!existing.Success) return ApiResponse<LabCheckpoint>.Fail(
             $"lab.checkpoint.listFailed: {existing.Error}", kind: existing.ErrorKind);
-        int cap = settings.Limits.MaxCheckpointsPerLab;
+        int cap = operationSettings.Limits.MaxCheckpointsPerLab;
         if (existing.Data!.Count >= cap)
             return ApiResponse<LabCheckpoint>.Fail(
                 $"lab.checkpoint.limitReached: lab '{labId}' holds {existing.Data!.Count}/{cap} checkpoints.",
@@ -508,15 +711,11 @@ public sealed class ResearchLabService : IResearchLabService
         try
         {
             string manifestPath = Path.Combine(resolved.Data.OwnedFolder, ManifestFileName);
-            ResearchPathProbe.Inspect(pathProbe, manifestPath);
-            Directory.CreateDirectory(resolved.Data.OwnedFolder);
-            await using (FileStream stream = File.Create(manifestPath))
-            {
-                await JsonSerializer.SerializeAsync(stream, lab, LabJsonContext.Default.Lab, cancellationToken).ConfigureAwait(false);
-            }
+            await AtomicResearchManifest.PublishAsync(manifestPath, lab, pathProbe, serialize, cancellationToken)
+                .ConfigureAwait(false);
             return ApiResponse<Lab>.Ok(lab);
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is IOException or JsonException or NotSupportedException)
         {
             return ApiResponse<Lab>.Fail($"lab.manifest.writeFailed: {ex.Message}",
                 kind: ApiErrorKind.OperationFailed, exception: ex);

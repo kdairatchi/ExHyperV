@@ -257,19 +257,28 @@ static void ConfigureServices(IHostApplicationBuilder builder, McpLaunchOptions 
     builder.Services.AddSingleton<VmKvpTools>();
     builder.Services.AddSingleton<GpuTools>();
     builder.Services.AddSingleton<ExHyperV.Research.IResearchSettingsService>(_ => new ExHyperV.Research.ResearchSettingsService());
+    builder.Services.AddSingleton<ExHyperV.Research.IResearchSettingsAccessor>(sp =>
+        new ExHyperV.Research.ResearchSettingsAccessor(
+            sp.GetRequiredService<ExHyperV.Research.IResearchSettingsService>()));
     builder.Services.AddSingleton<ExHyperV.Research.IResearchProfileStore, ExHyperV.Research.ProfileLoader>();
     builder.Services.AddSingleton<ExHyperV.Research.ProfileResolver>(sp =>
-        new ExHyperV.Research.ProfileResolver(sp.GetRequiredService<ExHyperV.Research.IResearchProfileStore>()));
+        new ExHyperV.Research.ProfileResolver(
+            sp.GetRequiredService<ExHyperV.Research.IResearchProfileStore>(),
+            sp.GetRequiredService<ExHyperV.Research.IResearchSettingsAccessor>()));
     builder.Services.AddSingleton<ExHyperV.Research.ILabHyperVBackend, ExHyperV.Research.DefaultLabHyperVBackend>();
     builder.Services.AddSingleton<ExHyperV.Research.IResearchLabService>(sp =>
-        new ExHyperV.Research.ResearchLabService(sp.GetRequiredService<ExHyperV.Research.ILabHyperVBackend>()));
+        new ExHyperV.Research.ResearchLabService(
+            ExHyperV.Research.ResearchSettings.Default,
+            sp.GetRequiredService<ExHyperV.Research.ILabHyperVBackend>(),
+            sp.GetRequiredService<ExHyperV.Research.IResearchSettingsAccessor>()));
     builder.Services.AddSingleton<ExHyperV.Research.ResearchSettings>(_ => ExHyperV.Research.ResearchSettings.Default);
     builder.Services.AddSingleton<ExHyperV.Research.IResearchRunService>(sp =>
         new ExHyperV.Research.ResearchRunService(sp.GetRequiredService<ExHyperV.Research.ResearchSettings>()));
     builder.Services.AddSingleton<ExHyperV.Research.IToolAdapterRegistry>(sp =>
         new ExHyperV.Research.ToolAdapterRegistry(
         [
-            new ExHyperV.Research.HashMetadataAdapter(),
+            new ExHyperV.Research.HashMetadataAdapter(
+                sp.GetRequiredService<ExHyperV.Research.IResearchSettingsAccessor>()),
             new ExHyperV.Research.NoopAdapter(),
         ]));
     builder.Services.AddSingleton<ExHyperV.Research.IResearchCompletionStore>(sp =>

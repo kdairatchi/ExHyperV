@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,7 +10,9 @@ using ExHyperV.Mcp.Hosting;
 using ExHyperV.Mcp.Tools;
 using ExHyperV.Research;
 using ExHyperV.Tools;
+using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
 
 namespace ExHyperV.Mcp.Tests.Research;
 
@@ -23,12 +26,24 @@ public sealed class ResearchLabToolsTests
 {
     private string workspaceRoot = string.Empty;
     private ResearchSettings settings = ResearchSettings.Default;
+    private string baseImagePath = string.Empty;
+
+    private ResearchLabService CreateService(CountingBackend backend, bool available = true)
+    {
+        var gate = new LabPreflightGate(readFacts: (request, _) => Task.FromResult<LabHostFacts?>(available
+            ? new LabHostFacts(request, Environment.MachineName, DateTimeOffset.UtcNow,
+                new HostCapabilities(true, true, 8192, 80L * 1024 * 1024 * 1024))
+            : null));
+        return new ResearchLabService(settings, backend, ResearchPathProbe.Instance, gate);
+    }
 
     [TestInitialize]
     public void CreateIsolatedWorkspace()
     {
         workspaceRoot = Path.Combine(Path.GetTempPath(), "ExHyperV-McpLabTests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(workspaceRoot);
+        baseImagePath = Path.Combine(workspaceRoot, "base.vhdx");
+        File.WriteAllText(baseImagePath, "test base image");
         settings = ResearchSettings.Default with
         {
             Paths = PathConfig.Default with
@@ -51,7 +66,7 @@ public sealed class ResearchLabToolsTests
     public async Task Destroy_WithMismatchedResource_DoesNotReachBackend(string field)
     {
         CountingBackend backend = new();
-        ResearchLabService service = new(settings, backend);
+        ResearchLabService service = CreateService(backend);
         ResearchLabTools tools = new(service, new ProfileResolver(new ProfileLoader()));
         Lab lab = await ProvisionLab(service);
         Lab other = await ProvisionLab(service);
@@ -74,7 +89,7 @@ public sealed class ResearchLabToolsTests
     public async Task Destroy_WithCorrectKey_UsesTheProvisionedVmGuid()
     {
         CountingBackend backend = new();
-        ResearchLabService service = new(settings, backend);
+        ResearchLabService service = CreateService(backend);
         ResearchLabTools tools = new(service, new ProfileResolver(new ProfileLoader()));
         Lab lab = await ProvisionLab(service);
 
@@ -89,7 +104,7 @@ public sealed class ResearchLabToolsTests
     public async Task Destroy_WithWrongKey_NeverReachesBackend()
     {
         CountingBackend backend = new();
-        ResearchLabService service = new(settings, backend);
+        ResearchLabService service = CreateService(backend);
         ResearchLabTools tools = new(service, new ProfileResolver(new ProfileLoader()));
         Lab lab = await ProvisionLab(service);
 
@@ -103,7 +118,7 @@ public sealed class ResearchLabToolsTests
     public async Task Destroy_WithEmptyKey_NeverReachesBackend()
     {
         CountingBackend backend = new();
-        ResearchLabService service = new(settings, backend);
+        ResearchLabService service = CreateService(backend);
         ResearchLabTools tools = new(service, new ProfileResolver(new ProfileLoader()));
         Lab lab = await ProvisionLab(service);
 
@@ -117,7 +132,7 @@ public sealed class ResearchLabToolsTests
     public async Task CheckpointRestore_WithWrongKey_NeverReachesBackend()
     {
         CountingBackend backend = new();
-        ResearchLabService service = new(settings, backend);
+        ResearchLabService service = CreateService(backend);
         ResearchLabTools tools = new(service, new ProfileResolver(new ProfileLoader()));
         Lab lab = await ProvisionLab(service);
         LabCheckpoint ckpt = (await service.CreateCheckpointAsync(lab.LabId, "pre")).Data!;
@@ -132,7 +147,7 @@ public sealed class ResearchLabToolsTests
     public async Task CheckpointRestore_WithCorrectKey_ForwardsAndReachesBackend()
     {
         CountingBackend backend = new();
-        ResearchLabService service = new(settings, backend);
+        ResearchLabService service = CreateService(backend);
         ResearchLabTools tools = new(service, new ProfileResolver(new ProfileLoader()));
         Lab lab = await ProvisionLab(service);
         LabCheckpoint ckpt = (await service.CreateCheckpointAsync(lab.LabId, "pre")).Data!;
@@ -147,7 +162,7 @@ public sealed class ResearchLabToolsTests
     public async Task CheckpointDelete_WithWrongKey_NeverReachesBackend()
     {
         CountingBackend backend = new();
-        ResearchLabService service = new(settings, backend);
+        ResearchLabService service = CreateService(backend);
         ResearchLabTools tools = new(service, new ProfileResolver(new ProfileLoader()));
         Lab lab = await ProvisionLab(service);
         LabCheckpoint ckpt = (await service.CreateCheckpointAsync(lab.LabId, "pre")).Data!;
@@ -162,7 +177,7 @@ public sealed class ResearchLabToolsTests
     public async Task CheckpointDelete_WithCorrectKey_ForwardsAndReachesBackend()
     {
         CountingBackend backend = new();
-        ResearchLabService service = new(settings, backend);
+        ResearchLabService service = CreateService(backend);
         ResearchLabTools tools = new(service, new ProfileResolver(new ProfileLoader()));
         Lab lab = await ProvisionLab(service);
         LabCheckpoint ckpt = (await service.CreateCheckpointAsync(lab.LabId, "pre")).Data!;
@@ -210,7 +225,7 @@ public sealed class ResearchLabToolsTests
     public async Task List_ReturnsLabIds_FromRealService()
     {
         CountingBackend backend = new();
-        ResearchLabService service = new(settings, backend);
+        ResearchLabService service = CreateService(backend);
         ResearchLabTools tools = new(service, new ProfileResolver(new ProfileLoader()));
         Lab lab1 = await ProvisionLab(service);
         Lab lab2 = await ProvisionLab(service);
@@ -224,9 +239,48 @@ public sealed class ResearchLabToolsTests
         StringAssert.Contains(raw, lab2.LabId);
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RegisteredCreate_UsesCoreAdmissionGate(bool available)
+    {
+        CountingBackend backend = new();
+        ResearchLabService service = CreateService(backend, available);
+        Lab planned = (await service.PlanAsync(BuildResolved(), baseImagePath)).Data!;
+        var tools = new ResearchLabTools(service, new ProfileResolver(new ProfileLoader()));
+        await using var services = new ServiceCollection()
+            .AddSingleton(tools)
+            .AddSingleton(_ => new InvocationJournal(Path.Combine(workspaceRoot, "requests")))
+            .BuildServiceProvider();
+        var options = new McpServerOptions();
+        await using var server = McpServer.Create(new StdioServerTransport(options), options, serviceProvider: services);
+        var launch = McpLaunchOptions.Parse(["--toolsets", "research", "--access", "manage", "--loading", "all"]);
+        var tool = ToolRegistry.Create(launch).Single(t => t.ProtocolTool.Name == "research_lab_create");
+        var request = new RequestContext<CallToolRequestParams>(server, new JsonRpcRequest { Method = "tools/call" }, new()
+        {
+            Name = tool.ProtocolTool.Name,
+            Arguments = new Dictionary<string, JsonElement> { ["labId"] = JsonSerializer.SerializeToElement(planned.LabId) },
+        });
+
+        var result = await tool.InvokeAsync(request);
+
+        Assert.AreEqual(available, result.StructuredContent!.Value.GetProperty("success").GetBoolean(),
+            result.StructuredContent.Value.GetRawText());
+        if (available)
+        {
+            Assert.AreEqual("Provisioned", result.StructuredContent.Value.GetProperty("data").GetProperty("state").GetString());
+            CollectionAssert.AreEqual(new[] { "disk", "vm" }, backend.ProvisionSteps);
+        }
+        else
+        {
+            StringAssert.Contains(result.StructuredContent.Value.GetRawText(), "lab.preflight.missing");
+            Assert.IsEmpty(backend.ProvisionSteps);
+        }
+    }
+
     private async Task<Lab> ProvisionLab(ResearchLabService service)
     {
-        Lab planned = (await service.PlanAsync(BuildResolved(), baseImagePath: "C:\\fake.vhdx")).Data!;
+        Lab planned = (await service.PlanAsync(BuildResolved(), baseImagePath: baseImagePath)).Data!;
         ApiResponse<Lab> provisioned = await service.CreateAsync(planned.LabId);
         Assert.IsTrue(provisioned.Success, provisioned.Error);
         return provisioned.Data!;
@@ -265,6 +319,7 @@ public sealed class ResearchLabToolsTests
         public Task<ApiResponse> VerifyOwnershipAsync(Lab lab, bool allowMissing, CancellationToken cancellationToken = default)
             => Task.FromResult(ApiResponse.Ok());
 
+        public List<string> ProvisionSteps { get; } = [];
         public List<Guid> VmsDestroyed { get; } = [];
         public List<string> DisksDeleted { get; } = [];
         public List<(Guid Vm, Guid Id)> CheckpointsRestored { get; } = [];
@@ -272,9 +327,15 @@ public sealed class ResearchLabToolsTests
         private readonly Dictionary<Guid, List<BackendCheckpoint>> ckptsByVm = new();
 
         public Task<ApiResponse> CreateDifferencingDiskAsync(string baseImagePath, string diffDiskPath, CancellationToken cancellationToken = default)
-            => Task.FromResult(ApiResponse.Ok());
+        {
+            ProvisionSteps.Add("disk");
+            return Task.FromResult(ApiResponse.Ok());
+        }
         public Task<ApiResponse<LabResourceBinding>> CreateVmAsync(string vmName, string diffDiskPath, int vcpu, int memoryMiB, string? switchId, CancellationToken cancellationToken = default)
-            => Task.FromResult(ApiResponse<LabResourceBinding>.Ok(new(Guid.NewGuid(), "fixture-disk")));
+        {
+            ProvisionSteps.Add("vm");
+            return Task.FromResult(ApiResponse<LabResourceBinding>.Ok(new(Guid.NewGuid(), "fixture-disk")));
+        }
         public Task<ApiResponse> StartVmAsync(Guid vmId, CancellationToken cancellationToken = default)
             => Task.FromResult(ApiResponse.Ok());
         public Task<ApiResponse> StopVmAsync(Guid vmId, CancellationToken cancellationToken = default)

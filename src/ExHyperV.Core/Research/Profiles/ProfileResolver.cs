@@ -29,19 +29,48 @@ namespace ExHyperV.Research;
 public sealed class ProfileResolver
 {
     private readonly IResearchProfileStore store;
-    private readonly ResearchSettings settings;
+    private readonly ResearchSettings? frozenSettings;
+    private readonly IResearchSettingsAccessor? accessor;
 
     /// <summary>Create a resolver with system-default settings.</summary>
+    /// <remarks>
+    /// Policy drift is immaterial for this path: callers that need to observe
+    /// overlay writes without a process restart must use the accessor-aware
+    /// internal constructor (R-06 wires this via DI in production).
+    /// </remarks>
     public ProfileResolver(IResearchProfileStore store)
         : this(store, ResearchSettings.Default) { }
 
     /// <summary>Create a resolver with explicit <paramref name="settings"/>.</summary>
+    /// <remarks>
+    /// Policy drift is immaterial for this path: the pinned
+    /// <paramref name="settings"/> are used for every <see cref="ResolveAsync"/>
+    /// call made through this instance.
+    /// </remarks>
     public ProfileResolver(IResearchProfileStore store, ResearchSettings settings)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(settings);
         this.store = store;
-        this.settings = settings;
+        this.frozenSettings = settings;
+        this.accessor = null;
+    }
+
+    /// <summary>
+    /// R-06: resolver backed by a settings accessor. Each
+    /// <see cref="ResolveAsync"/> call loads a fresh validated snapshot at
+    /// operation start and uses it for the duration of that operation —
+    /// so an MCP safety override written between resolves is observable on
+    /// the next resolve without a process restart, and a mid-resolve write
+    /// does not retroactively change the decision for the current resolve.
+    /// </summary>
+    internal ProfileResolver(IResearchProfileStore store, IResearchSettingsAccessor accessor)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(accessor);
+        this.store = store;
+        this.frozenSettings = null;
+        this.accessor = accessor;
     }
 
     /// <summary>Resolve the profile with id <paramref name="id"/>.</summary>
@@ -60,10 +89,26 @@ public sealed class ProfileResolver
                 "profile.id.required: profile id must not be empty.",
                 kind: ApiErrorKind.InvalidArgument);
 
+        // R-06: single accessor read at operation start — the snapshot is
+        // immutable for this resolve, even if an overlay is written while
+        // we are composing.
+        ResearchSettings operationSettings;
+        if (accessor is not null)
+        {
+            ApiResponse<ResearchSettings> loaded = await accessor.GetCurrentAsync(cancellationToken).ConfigureAwait(false);
+            if (!loaded.Success || loaded.Data is null)
+                return ApiResponse<ResolvedProfile>.Fail(loaded.Error!, kind: loaded.ErrorKind, exception: loaded.Exception);
+            operationSettings = loaded.Data;
+        }
+        else
+        {
+            operationSettings = frozenSettings!;
+        }
+
         HashSet<string> visited = new(StringComparer.Ordinal);
         List<string> chain = [];
 
-        ApiResponse<JsonObject> composed = await ComposeAsync(id, visited, chain, depth: 0, cancellationToken).ConfigureAwait(false);
+        ApiResponse<JsonObject> composed = await ComposeAsync(id, visited, chain, depth: 0, operationSettings, cancellationToken).ConfigureAwait(false);
         if (!composed.Success || composed.Data is null)
             return ApiResponse<ResolvedProfile>.Fail(
                 composed.Error ?? "profile.resolve.failed: composition failed.",
@@ -89,7 +134,7 @@ public sealed class ProfileResolver
                 "profile.resolved.null: canonical JSON deserialised to null.",
                 kind: ApiErrorKind.InvalidArgument);
 
-        ApiResponse<Profile> validated = store.Validate(profile, settings);
+        ApiResponse<Profile> validated = store.Validate(profile, operationSettings);
         if (!validated.Success)
             return ApiResponse<ResolvedProfile>.Fail(
                 validated.Error ?? "profile.resolved.invalid: resolved profile failed validation.",
@@ -98,7 +143,7 @@ public sealed class ProfileResolver
         // T13b-3 validation order: profile validates against GLOBAL settings
         // (above), THEN its own settings block applies to produce the effective
         // settings downstream runs see. No circularity.
-        ApiResponse<ResearchSettings> effective = ProfileSettingsApplier.ApplyTightenOnly(profile.Settings, settings);
+        ApiResponse<ResearchSettings> effective = ProfileSettingsApplier.ApplyTightenOnly(profile.Settings, operationSettings);
         if (!effective.Success || effective.Data is null)
             return ApiResponse<ResolvedProfile>.Fail(effective.Error!, kind: effective.ErrorKind);
 
@@ -110,9 +155,10 @@ public sealed class ProfileResolver
         HashSet<string> visited,
         List<string> chain,
         int depth,
+        ResearchSettings operationSettings,
         CancellationToken cancellationToken)
     {
-        int maxDepth = settings.Limits.ExtendsChainMaxDepth;
+        int maxDepth = operationSettings.Limits.ExtendsChainMaxDepth;
         if (depth > maxDepth)
             return ApiResponse<JsonObject>.Fail(
                 $"profile.extends.tooDeep: extends chain exceeds max depth of {maxDepth} (last id: '{id}').",
@@ -137,7 +183,7 @@ public sealed class ProfileResolver
             return ApiResponse<JsonObject>.Ok(current);
         }
 
-        ApiResponse<JsonObject> parent = await ComposeAsync(parentId, visited, chain, depth + 1, cancellationToken).ConfigureAwait(false);
+        ApiResponse<JsonObject> parent = await ComposeAsync(parentId, visited, chain, depth + 1, operationSettings, cancellationToken).ConfigureAwait(false);
         if (!parent.Success || parent.Data is null)
             return parent;
 
