@@ -532,3 +532,14 @@ website/public/packages/
 # Extracted ExHyperV.WoW static assets (synced from src/ExHyperV.WoW/public/ui-design)
 website/public/ui-design/
 !/src/ExHyperV.Core/external/hvrdp/*.nupkg
+
+# Scratch, planning, session-local agent working material
+.scratch/
+
+# AI-assistant configuration and documentation (local-only)
+.claude/
+.cursor/
+.aider*
+AGENTS.md
+CLAUDE.md
+docs/agents/
